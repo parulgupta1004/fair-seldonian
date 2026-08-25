@@ -1,0 +1,136 @@
+{
+  "generated": "2026-08-25T15:11:27+00:00",
+  "status": "preliminary",
+  "known_issues": [
+    "fairlearn: in-sample gap 0.1908 is identical to the unconstrained baseline, so the constraint is not being applied"
+  ],
+  "protocol": {
+    "dataset": "adult",
+    "dataset_note": "12000 rows, 50 features, sex and race excluded",
+    "rows": 12000,
+    "seeds": 1,
+    "epsilon": 0.15,
+    "delta": 0.05,
+    "constraint": "demographic parity"
+  },
+  "summary": {
+    "unconstrained": {
+      "method": "unconstrained",
+      "runs": 1,
+      "abstentions": 0,
+      "errors": 0,
+      "returned_a_model": 1,
+      "accuracy": 0.8453333333333334,
+      "mean_train_gap": 0.19076089554617165,
+      "mean_test_gap": 0.17643076084303555,
+      "violation_rate": 1.0,
+      "seconds_per_run": 0.07382883300306275
+    },
+    "fair-seldonian": {
+      "method": "fair-seldonian",
+      "runs": 1,
+      "abstentions": 0,
+      "errors": 0,
+      "returned_a_model": 1,
+      "accuracy": 0.47833333333333333,
+      "mean_train_gap": 0.008375428252728911,
+      "mean_test_gap": 0.0157151506122436,
+      "violation_rate": 0.0,
+      "seconds_per_run": 3.1151699170004576
+    },
+    "seldonian-toolkit": {
+      "method": "seldonian-toolkit",
+      "runs": 1,
+      "abstentions": 1,
+      "errors": 0,
+      "returned_a_model": 0,
+      "accuracy": null,
+      "mean_train_gap": null,
+      "mean_test_gap": null,
+      "violation_rate": null,
+      "seconds_per_run": 0.06463533399801236
+    },
+    "fairlearn": {
+      "method": "fairlearn",
+      "runs": 1,
+      "abstentions": 0,
+      "errors": 0,
+      "returned_a_model": 1,
+      "accuracy": 0.8453333333333334,
+      "mean_train_gap": 0.19076089554617165,
+      "mean_test_gap": 0.17643076084303555,
+      "violation_rate": 1.0,
+      "seconds_per_run": 0.4433730829914566
+    },
+    "aif360": {
+      "method": "aif360",
+      "runs": 1,
+      "abstentions": 0,
+      "errors": 0,
+      "returned_a_model": 1,
+      "accuracy": 0.8413333333333334,
+      "mean_train_gap": 0.09947573898494144,
+      "mean_test_gap": 0.08337734048859036,
+      "violation_rate": 0.0,
+      "seconds_per_run": 0.01324233399645891
+    }
+  },
+  "runs": {
+    "unconstrained": [
+      {
+        "seed": 0,
+        "abstained": false,
+        "seconds": 0.07382883300306275,
+        "accuracy": 0.8453333333333334,
+        "train_gap": 0.19076089554617165,
+        "test_gap": 0.17643076084303555,
+        "violation": 0.026430760843035556,
+        "violated": true
+      }
+    ],
+    "fair-seldonian": [
+      {
+        "seed": 0,
+        "abstained": false,
+        "seconds": 3.1151699170004576,
+        "accuracy": 0.47833333333333333,
+        "train_gap": 0.008375428252728911,
+        "test_gap": 0.0157151506122436,
+        "violation": -0.1342848493877564,
+        "violated": false
+      }
+    ],
+    "seldonian-toolkit": [
+      {
+        "seed": 0,
+        "abstained": true,
+        "seconds": 0.06463533399801236,
+        "note": "NSF"
+      }
+    ],
+    "fairlearn": [
+      {
+        "seed": 0,
+        "abstained": false,
+        "seconds": 0.4433730829914566,
+        "accuracy": 0.8453333333333334,
+        "train_gap": 0.19076089554617165,
+        "test_gap": 0.17643076084303555,
+        "violation": 0.026430760843035556,
+        "violated": true
+      }
+    ],
+    "aif360": [
+      {
+        "seed": 0,
+        "abstained": false,
+        "seconds": 0.01324233399645891,
+        "accuracy": 0.8413333333333334,
+        "train_gap": 0.09947573898494144,
+        "test_gap": 0.08337734048859036,
+        "violation": -0.06662265951140964,
+        "violated": false
+      }
+    ]
+  }
+}

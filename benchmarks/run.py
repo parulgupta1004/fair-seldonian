@@ -33,24 +33,9 @@ import numpy as np
 warnings.filterwarnings("ignore")
 
 from benchmarks.adapters import ARMS  # noqa: E402
+from benchmarks.datasets import LOADERS  # noqa: E402
 
 RESULTS = Path(__file__).resolve().parent / "results"
-
-
-def make_data(n: int, seed: int):
-    """Two groups with different base rates, and features that leak membership.
-
-    The leakage is the point: it is what makes an unconstrained classifier
-    unfair, and therefore what the mitigations have to work against.
-    """
-    rng = np.random.default_rng(seed)
-    A = rng.integers(0, 2, n)
-    X = np.column_stack(
-        [rng.normal(size=n), rng.normal(size=n) + 0.8 * A, rng.normal(size=n)]
-    )
-    p = 0.25 + 0.35 * A + 0.10 * (X[:, 0] > 0)
-    Y = (rng.random(n) < np.clip(p, 0, 1)).astype(int)
-    return X, Y, A
 
 
 def parity_gap(pred: np.ndarray, A: np.ndarray) -> float:
@@ -62,19 +47,36 @@ def parity_gap(pred: np.ndarray, A: np.ndarray) -> float:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--dataset", default="compas", choices=sorted(LOADERS))
     ap.add_argument("--seeds", type=int, default=20)
-    ap.add_argument("--n", type=int, default=20000, help="rows per draw")
     ap.add_argument("--epsilon", type=float, default=0.15)
     ap.add_argument("--delta", type=float, default=0.05)
     ap.add_argument("--smoke", action="store_true", help="one seed, small n")
     ap.add_argument("--out", default=str(RESULTS / "comparison.json"))
     args = ap.parse_args()
     if args.smoke:
-        args.seeds, args.n = 1, 4000
+        args.seeds = 1
+
+    data = LOADERS[args.dataset]()
+    print(
+        f"  {data.name}: {len(data.X)} rows, {data.X.shape[1]} features, "
+        f"predicting '{data.positive_label}'"
+    )
+    print(
+        f"  groups: {data.group_names[0]} n={(data.A == 0).sum()}, "
+        f"{data.group_names[1]} n={(data.A == 1).sum()}"
+    )
+    for g, label in enumerate(data.group_names):
+        print(f"    base rate {label:<20} {data.Y[data.A == g].mean():.3f}")
 
     per_arm: dict[str, list[dict]] = {name: [] for name in ARMS}
     for seed in range(args.seeds):
-        X, Y, A = make_data(args.n, seed)
+        # A fresh split per seed. The data is fixed, so the seed varies which
+        # half each arm trains on -- which is the sampling variation that the
+        # out-of-sample violation rate is measuring.
+        rng = np.random.default_rng(seed)
+        order = rng.permutation(len(data.X))
+        X, Y, A = data.X[order], data.Y[order], data.A[order]
         cut = len(X) // 2
         tr = slice(0, cut)
         te = slice(cut, None)
@@ -103,15 +105,20 @@ def main() -> None:
             else:
                 pred = outcome.predict(X[te], A[te])
                 gap = parity_gap(pred, A[te])
+                # Also on the data it trained on. The empirical mitigators are
+                # supposed to satisfy the constraint here; if they do not, the
+                # adapter is misconfigured and the test-set number means nothing.
+                train_gap = parity_gap(outcome.predict(X[tr], A[tr]), A[tr])
                 row.update(
                     accuracy=float((pred == Y[te]).mean()),
+                    train_gap=train_gap,
                     test_gap=gap,
                     violation=gap - args.epsilon,
                     violated=bool(gap > args.epsilon),
                 )
                 print(
                     f"  seed {seed} {name:<18} acc={row['accuracy']:.3f} "
-                    f"gap={gap:.4f} "
+                    f"train_gap={train_gap:.4f} test_gap={gap:.4f} "
                     f"{'VIOLATES' if row['violated'] else 'ok':<8} {elapsed:.1f}s"
                 )
             per_arm[name].append(row)
@@ -127,6 +134,9 @@ def main() -> None:
             "errors": len(errored),
             "returned_a_model": len(kept),
             "accuracy": float(np.mean([r["accuracy"] for r in kept])) if kept else None,
+            "mean_train_gap": float(np.mean([r["train_gap"] for r in kept]))
+            if kept
+            else None,
             "mean_test_gap": float(np.mean([r["test_gap"] for r in kept]))
             if kept
             else None,
@@ -142,11 +152,33 @@ def main() -> None:
             else None,
         }
 
+    # An arm whose in-sample gap matches the unconstrained baseline is not
+    # mitigating at all -- that is a broken adapter, not a finding about the
+    # library. Record it in the artifact so a stale result file cannot be read
+    # as a claim.
+    base = summary.get("unconstrained", {})
+    suspect = []
+    for name, s in summary.items():
+        if name == "unconstrained" or s["mean_train_gap"] is None:
+            continue
+        if (
+            base.get("mean_train_gap")
+            and abs(s["mean_train_gap"] - base["mean_train_gap"]) < 1e-6
+        ):
+            suspect.append(
+                f"{name}: in-sample gap {s['mean_train_gap']:.4f} is identical to the "
+                "unconstrained baseline, so the constraint is not being applied"
+            )
+
     payload = {
         "generated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "status": "preliminary" if suspect else "ok",
+        "known_issues": suspect,
         "protocol": {
+            "dataset": data.name,
+            "dataset_note": data.note,
+            "rows": len(data.X),
             "seeds": args.seeds,
-            "rows_per_draw": args.n,
             "epsilon": args.epsilon,
             "delta": args.delta,
             "constraint": "demographic parity",
@@ -158,13 +190,22 @@ def main() -> None:
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(payload, indent=2) + "\n")
     print(f"\nwrote {out}")
+    for issue in suspect:
+        print(f"  SUSPECT ARM  {issue}")
 
-    print(f"\n  {'arm':<20}{'acc':>7}{'gap':>8}{'viol rate':>11}{'abstain':>9}")
+    print(
+        f"\n  {'arm':<20}{'acc':>7}{'train gap':>11}{'test gap':>10}"
+        f"{'viol rate':>11}{'abstain':>9}"
+    )
     for name, s in summary.items():
         acc = f"{s['accuracy']:.3f}" if s["accuracy"] is not None else "-"
+        tg = f"{s['mean_train_gap']:.4f}" if s["mean_train_gap"] is not None else "-"
         gap = f"{s['mean_test_gap']:.4f}" if s["mean_test_gap"] is not None else "-"
         vr = f"{s['violation_rate']:.2f}" if s["violation_rate"] is not None else "-"
-        print(f"  {name:<20}{acc:>7}{gap:>8}{vr:>11}{s['abstentions']:>5}/{s['runs']}")
+        print(
+            f"  {name:<20}{acc:>7}{tg:>11}{gap:>10}{vr:>11}"
+            f"{s['abstentions']:>5}/{s['runs']}"
+        )
 
 
 if __name__ == "__main__":

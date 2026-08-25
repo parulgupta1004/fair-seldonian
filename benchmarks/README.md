@@ -66,3 +66,25 @@ inFairness). They are irrelevant here and can be ignored.
 
 Results are written to `benchmarks/results/` and committed, so the documentation
 can render them without anyone re-running four training algorithms.
+
+## Known issue: the Fairlearn arm is not mitigating
+
+**Do not read the Fairlearn rows in `results/` as findings.** On Adult its
+accuracy, in-sample gap and out-of-sample gap are *identical* to the
+unconstrained baseline (0.845 / 0.1908 / 0.1764), so `ExponentiatedGradient` is
+returning the unmitigated model. That is a fault in the adapter here, not in
+Fairlearn.
+
+Ruled out so far: the gap is unchanged across `predict()`,
+`predict(random_state=0)` and a thresholded `_pmf_predict`, and unchanged at
+`eps` of 0.15, 0.05 and 0.01. The reduction converges — eight predictors — but
+to a solution that violates its own `difference_bound`. The leading suspicion is
+that taking a point prediction from the ensemble discards the randomisation the
+guarantee depends on.
+
+The `run.py` summary flags any arm whose in-sample gap matches the baseline, and
+writes `status: preliminary` plus a `known_issues` list into the result file, so
+a stale artifact cannot be mistaken for a clean result.
+
+The AIF360 arm, by contrast, demonstrably works: on Adult it moves the in-sample
+gap from 0.1908 to 0.0995 at a cost of 0.004 accuracy.

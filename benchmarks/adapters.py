@@ -36,6 +36,24 @@ class Outcome:
     note: str = ""
 
 
+def unconstrained_arm(X, Y, A, epsilon: float, delta: float) -> Outcome:
+    """No mitigation at all. The reference point for both other columns.
+
+    Without it the accuracy figures have no scale -- a mitigated model at 0.51
+    means nothing until you know what was available -- and the gap column has no
+    baseline to show the mitigations moving away from.
+    """
+    from sklearn.linear_model import LogisticRegression
+
+    model = LogisticRegression(max_iter=1000).fit(X, Y)
+    return Outcome(
+        "baseline",
+        "LogisticRegression",
+        False,
+        predict=lambda Xn, An: model.predict(Xn).astype(int),
+    )
+
+
 def fair_seldonian_arm(X, Y, A, epsilon: float, delta: float) -> Outcome:
     """This library: certify demographic parity or refuse."""
     from fair_seldonian import QSA, SeldonianConfig, demographic_parity, predict
@@ -159,6 +177,7 @@ def aif360_arm(X, Y, A, epsilon: float, delta: float) -> Outcome:
 #: Every arm, in the order the results table reports them: the two that can
 #: refuse first, then the two that cannot.
 ARMS = {
+    "unconstrained": unconstrained_arm,
     "fair-seldonian": fair_seldonian_arm,
     "seldonian-toolkit": seldonian_toolkit_arm,
     "fairlearn": fairlearn_arm,
