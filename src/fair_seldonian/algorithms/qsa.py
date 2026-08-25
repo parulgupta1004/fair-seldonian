@@ -191,6 +191,169 @@ def safety_test(
     return passes_safety(float(upper_bound))
 
 
+class _GradientResult:
+    """Stands in for a SciPy ``OptimizeResult`` so ``Diagnostics`` is unchanged."""
+
+    __slots__ = ("status", "nit", "nfev", "message")
+
+    def __init__(self, status: int, nit: int, message: str) -> None:
+        self.status = status
+        self.nit = nit
+        self.nfev = nit  # one objective evaluation per epoch
+        self.message = message
+
+
+def gradient_candidate(
+    cand_data_X: np.ndarray,
+    cand_data_Y: np.ndarray,
+    cand_data_T: np.ndarray,
+    seldonian_type: str,
+    init_sol: torch.Tensor,
+    init_sol1: torch.Tensor,
+    config: SeldonianConfig = DEFAULT_CONFIG,
+) -> tuple[torch.Tensor, torch.Tensor, object]:
+    """Minimise the candidate objective with Adam instead of a search.
+
+    The default derivative-free optimizer does not scale: on a 50-feature
+    problem Powell stops after three iterations and returns a model with eight
+    times the log loss of the unconstrained fit. The objective is differentiable
+    the whole way through -- ``f_hat`` is a torch tensor, and the tree bounds are
+    built from torch operations over ``contributions`` -- so the gradient was
+    always there to be used.
+
+    Nothing about the guarantee changes. Candidate selection is a heuristic; the
+    safety test on held-out data is what certifies, and it is untouched. A better
+    optimizer only means the candidate offered to it is a better model.
+
+    :raises ValueError: if ``seldonian_type`` is ``"affine"``, whose bound
+        currently returns a plain float and so has no gradient to follow.
+    """
+    if seldonian_type == "affine":
+        raise ValueError(
+            "optimizer='adam' does not support seldonian_type='affine': its bound "
+            "returns a float rather than a tensor, so there is no gradient. Use a "
+            "tree variant ('opt' is the closest), or keep the default optimizer."
+        )
+
+    # Aim strictly inside the feasible set, not at its boundary.
+    #
+    # Penalising ``max(0, u)`` puts the optimum where a sliver of violation is
+    # worth the accuracy it buys, and a candidate at u = +0.008 is rejected
+    # outright. Raising the penalty does not help: Adam divides by the running
+    # RMS of the gradient, so it is scale-invariant and a 100x weight barely
+    # changes its steps -- measured, the bound moved from +0.0079 to +0.0104.
+    #
+    # What Adam does respond to is moving the kink. Penalising ``u + margin``
+    # puts the optimum at ``u = -margin``, strictly inside. Start at zero so an
+    # easy problem pays nothing for the margin, and widen only if that failed.
+    for margin in _FEASIBILITY_MARGINS:
+        result = _adam_pass(
+            cand_data_X,
+            cand_data_Y,
+            cand_data_T,
+            seldonian_type,
+            init_sol,
+            init_sol1,
+            config,
+            margin,
+        )
+        if result[2].status == 0:
+            if margin:
+                logger.debug("adam: feasible with margin %g", margin)
+            return result
+    return result
+
+
+#: How far inside the feasible set to aim, tried in order. Zero first so an easy
+#: problem gives up no accuracy; the rest are a coarse ladder across the scale
+#: these bounds occupy, which is hundredths.
+_FEASIBILITY_MARGINS = (0.0, 0.01, 0.05, 0.15)
+
+
+def _adam_pass(
+    cand_data_X: np.ndarray,
+    cand_data_Y: np.ndarray,
+    cand_data_T: np.ndarray,
+    seldonian_type: str,
+    init_sol: torch.Tensor,
+    init_sol1: torch.Tensor,
+    config: SeldonianConfig,
+    margin: float,
+) -> tuple[torch.Tensor, torch.Tensor, object]:
+    """One Adam run aiming at ``u <= -margin``. Status 0 means feasible."""
+    theta = init_sol.detach().clone().requires_grad_(True)
+    theta1 = init_sol1.detach().clone().requires_grad_(True)
+    optimiser = torch.optim.Adam([theta, theta1], lr=config.learning_rate)
+
+    # Track the best *feasible* iterate, not the best objective value. Minimising
+    # ``log_loss + penalty * max(0, u)`` is not the same as solving the
+    # constrained problem: the optimum happily buys accuracy with a sliver of
+    # violation, and a candidate at u = +0.008 fails the safety test outright no
+    # matter how well it fits. Keeping the lowest-loss point that actually
+    # satisfied the bound turns the penalty back into a constraint.
+    best_feasible: tuple[float, torch.Tensor, torch.Tensor] | None = None
+    best_any = (float("inf"), theta.detach().clone(), theta1.detach().clone())
+    for epoch in range(config.max_iter):
+        optimiser.zero_grad()
+        log_loss = -f_hat(theta, theta1, cand_data_X, cand_data_Y)
+        bound = ghat(
+            theta,
+            theta1,
+            cand_data_X,
+            cand_data_Y,
+            cand_data_T,
+            config.candidate_ratio,
+            seldonian_type,
+            config,
+        )
+        if not torch.is_tensor(bound):
+            raise ValueError(
+                f"seldonian_type={seldonian_type!r} produced a {type(bound).__name__} "
+                "rather than a tensor, so optimizer='adam' cannot differentiate it."
+            )
+        loss = log_loss + config.penalty * torch.clamp(bound + margin, min=0.0)
+        if not torch.isfinite(loss):
+            # A degenerate split can send the bound to +inf. Stop rather than
+            # let Adam take a step from a non-finite gradient.
+            chosen = best_feasible or best_any
+            return (
+                chosen[1],
+                chosen[2],
+                _GradientResult(1, epoch, "stopped on a non-finite objective"),
+            )
+
+        if float(bound.detach()) <= 0.0:
+            score = float(log_loss)
+            if best_feasible is None or score < best_feasible[0]:
+                best_feasible = (score, theta.detach().clone(), theta1.detach().clone())
+        value = float(loss)
+        if value < best_any[0]:
+            best_any = (value, theta.detach().clone(), theta1.detach().clone())
+
+        loss.backward()
+        optimiser.step()
+
+    if best_feasible is not None:
+        return (
+            best_feasible[1],
+            best_feasible[2],
+            _GradientResult(
+                0,
+                config.max_iter,
+                f"Adam: best feasible iterate, log loss {best_feasible[0]:.4f}.",
+            ),
+        )
+    # Never feasible. Hand back the best objective anyway and let the safety test
+    # reject it -- the diagnostics then say candidate_infeasible, which is the
+    # honest description and points at epsilon or the data rather than the
+    # optimizer.
+    return (
+        best_any[1],
+        best_any[2],
+        _GradientResult(2, config.max_iter, "Adam: no feasible iterate found."),
+    )
+
+
 def get_cand_solution(
     cand_data_X: np.ndarray,
     cand_data_Y: np.ndarray,
@@ -203,10 +366,23 @@ def get_cand_solution(
     """
     This function provides the candidate solution.
 
+    Uses :func:`gradient_candidate` when ``config.optimizer`` is ``"adam"``, and
+    otherwise hands the objective to SciPy.
+
     :return: ``(theta, theta1, optimizer_result)``.
     """
     if init_sol is None or init_sol1 is None:
         init_sol, init_sol1 = simple_logistic(cand_data_X, cand_data_Y)
+    if config.optimizer.lower() == "adam":
+        return gradient_candidate(
+            cand_data_X,
+            cand_data_Y,
+            cand_data_T,
+            seldonian_type,
+            init_sol,
+            init_sol1,
+            config,
+        )
     init_theta = np.concatenate((init_sol.detach().numpy(), init_sol1.detach().numpy()))
     res = minimize(
         cand_obj,

@@ -99,3 +99,39 @@ def test_constraint_groups_reads_every_group_the_constraint_names() -> None:
     assert constraint_groups("TPR(F) TPR(M) - abs 0.05 -") == ["F", "M"]
     # Constants and operators contribute no groups, and repeats collapse.
     assert constraint_groups("PR(1) PR(1) - abs 0.2 -") == ["1"]
+
+
+def test_gradient_optimizer_runs_and_fits_better_than_powell() -> None:
+    """The gradient path is experimental, so pin what it does do.
+
+    It is not asserted to certify: on this problem it converges just outside the
+    feasible set and returns no solution. What it demonstrably fixes is the
+    fitting, which is the defect it exists to address -- Powell stops after a
+    couple of iterations and returns a model many times worse than the
+    unconstrained fit.
+    """
+    from dataclasses import replace
+
+    from fair_seldonian import f_hat
+
+    Xt, Yt, Tt, _, _, _ = _split()
+    powell = SeldonianConfig(delta=0.05)
+    adam = replace(powell, optimizer="adam", max_iter=100, learning_rate=0.05)
+
+    r_p = QSA(Xt, Yt, Tt, "opt", None, None, powell)
+    r_a = QSA(Xt, Yt, Tt, "opt", None, None, adam)
+    loss = lambda r: -float(f_hat(r.theta, r.theta1, Xt, Yt))  # noqa: E731
+    assert loss(r_a) < loss(r_p), (
+        f"gradient path should fit better: adam={loss(r_a):.4f} powell={loss(r_p):.4f}"
+    )
+    assert r_a.diagnostics.optimizer_iterations == 100
+
+
+def test_gradient_optimizer_refuses_affine() -> None:
+    """The affine bound returns a float, so there is no gradient to follow."""
+    from dataclasses import replace
+
+    Xt, Yt, Tt, _, _, _ = _split(n=400)
+    config = replace(SeldonianConfig(), optimizer="adam", max_iter=5)
+    with pytest.raises(ValueError, match="does not support"):
+        QSA(Xt, Yt, Tt, "affine", None, None, config)

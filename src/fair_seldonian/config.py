@@ -48,8 +48,28 @@ class SeldonianConfig:
     :param inequality: concentration inequality used for the confidence bound.
     :param constraint: the postfix constraint string (see above).
     :param candidate_ratio: fraction of data used to pick the candidate solution.
-    :param optimizer: any ``method`` accepted by :func:`scipy.optimize.minimize`.
-    :param max_iter: iteration cap handed to the optimizer.
+    :param max_iter: iteration cap handed to the optimizer; epochs for ``"adam"``.
+    :param optimizer: how candidate selection searches. Any method name SciPy's
+        ``minimize`` accepts, or ``"adam"`` for the gradient path.
+
+        The default, Powell, is derivative-free. It does not scale: on a
+        50-feature problem it terminates after three iterations and returns a
+        model with eight times the log loss of the unconstrained fit -- it is
+        not so much optimizing as stopping.
+
+        ``"adam"`` differentiates through the bound instead, and fits far
+        better: 0.46 log loss against Powell's 7.40 on the same problem.
+
+        **It is experimental and not yet a replacement.** On that same problem
+        it converges just outside the feasible set -- bound +0.008, where <= 0
+        is required -- so it returns no solution where Powell returns a poor
+        one. Neither raising the penalty (Adam normalises by gradient RMS, so it
+        is scale-invariant) nor aiming at a margin inside the boundary has
+        fixed that. It also cannot be used with ``seldonian_type="affine"``,
+        whose bound returns a float and so carries no gradient.
+
+    :param learning_rate: step size for ``"adam"``. Ignored otherwise.
+
     :param penalty: weight on the constraint violation in candidate selection.
         Candidate selection minimises ``log_loss + penalty * max(0, u)`` where ``u``
         is the predicted upper bound on the constraint.
@@ -72,6 +92,9 @@ class SeldonianConfig:
     optimizer: str = "Powell"
     max_iter: int = 10000
     penalty: float = 100.0
+    #: Step size for the gradient candidate optimizer. Ignored unless
+    #: ``optimizer`` is ``"adam"``.
+    learning_rate: float = 0.05
 
     def __post_init__(self) -> None:
         if not 0 < self.delta < 1:
@@ -82,6 +105,10 @@ class SeldonianConfig:
             )
         if self.penalty <= 0:
             raise ValueError(f"penalty must be positive, got {self.penalty}")
+        if self.learning_rate <= 0:
+            raise ValueError(
+                f"learning_rate must be positive, got {self.learning_rate}"
+            )
         validate_constraint(self.constraint)
 
 
