@@ -1,0 +1,166 @@
+"""One adapter per library, each reduced to the same contract.
+
+Every arm takes a training split and returns an :class:`Outcome`: either a
+predictor, or an abstention. Only the two certified methods can abstain --
+Fairlearn and AIF360 always return a model, which is the asymmetry the benchmark
+exists to measure, not a defect.
+
+Keeping the adapters here, apart from the protocol in ``run.py``, means each
+library's fiddly setup is written down once and the comparison itself stays
+readable.
+"""
+
+from __future__ import annotations
+
+import warnings
+from dataclasses import dataclass
+from typing import Callable
+
+import numpy as np
+
+warnings.filterwarnings("ignore")
+
+#: ``(X, A) -> {0, 1}`` labels. A takes the sensitive column because some
+#: mitigators need it at prediction time.
+Predictor = Callable[[np.ndarray, np.ndarray], np.ndarray]
+
+
+@dataclass
+class Outcome:
+    """What one library did with one training split."""
+
+    library: str
+    method: str
+    abstained: bool
+    predict: Predictor | None = None
+    note: str = ""
+
+
+def fair_seldonian_arm(X, Y, A, epsilon: float, delta: float) -> Outcome:
+    """This library: certify demographic parity or refuse."""
+    from fair_seldonian import QSA, SeldonianConfig, demographic_parity, predict
+
+    config = SeldonianConfig(
+        constraint=demographic_parity(epsilon, groups=("1", "0")), delta=delta
+    )
+    result = QSA(X, Y.astype(float), A.astype(str), "opt", None, None, config)
+    if not result.passed_safety:
+        return Outcome(
+            "fair-seldonian",
+            "QSA (opt)",
+            True,
+            note=result.diagnostics.failure_mode,
+        )
+    theta, theta1 = result.theta, result.theta1
+    return Outcome(
+        "fair-seldonian",
+        "QSA (opt)",
+        False,
+        predict=lambda Xn, An: (
+            predict(theta, theta1, Xn).detach().numpy() > 0.5
+        ).astype(int),
+    )
+
+
+def seldonian_toolkit_arm(X, Y, A, epsilon: float, delta: float) -> Outcome:
+    """The reference implementation, on the same constraint."""
+    from seldonian.dataset import SupervisedDataSet, SupervisedMetaData
+    from seldonian.models import objectives
+    from seldonian.models.models import BinaryLogisticRegressionModel
+    from seldonian.parse_tree.parse_tree import ParseTree
+    from seldonian.seldonian_algorithm import SeldonianAlgorithm
+    from seldonian.spec import SupervisedSpec
+
+    S = np.column_stack([(A == 0).astype(int), (A == 1).astype(int)])
+    meta = SupervisedMetaData(
+        sub_regime="classification",
+        all_col_names=[f"f{i}" for i in range(X.shape[1])] + ["A0", "A1", "label"],
+        feature_col_names=[f"f{i}" for i in range(X.shape[1])],
+        label_col_names=["label"],
+        sensitive_col_names=["A0", "A1"],
+    )
+    dataset = SupervisedDataSet(
+        features=X, labels=Y, sensitive_attrs=S, num_datapoints=len(X), meta=meta
+    )
+    tree = ParseTree(
+        delta=delta,
+        regime="supervised_learning",
+        sub_regime="classification",
+        columns=["A0", "A1"],
+    )
+    tree.build_tree(f"abs((PR | [A1]) - (PR | [A0])) - {epsilon}")
+
+    model = BinaryLogisticRegressionModel()
+    spec = SupervisedSpec(
+        dataset=dataset,
+        model=model,
+        parse_trees=[tree],
+        sub_regime="classification",
+        frac_data_in_safety=0.6,
+        primary_objective=objectives.binary_logistic_loss,
+    )
+    passed, solution = SeldonianAlgorithm(spec).run()
+    if passed is not True:
+        return Outcome(
+            "seldonian-toolkit", "SeldonianAlgorithm", True, note=str(solution)
+        )
+    return Outcome(
+        "seldonian-toolkit",
+        "SeldonianAlgorithm",
+        False,
+        predict=lambda Xn, An: (model.predict(solution, Xn) > 0.5).astype(int),
+    )
+
+
+def fairlearn_arm(X, Y, A, epsilon: float, delta: float) -> Outcome:
+    """In-processing reduction. Bounds the disparity it sees; never refuses."""
+    from fairlearn.reductions import DemographicParity, ExponentiatedGradient
+    from sklearn.linear_model import LogisticRegression
+
+    eg = ExponentiatedGradient(
+        LogisticRegression(max_iter=1000),
+        DemographicParity(difference_bound=epsilon),
+    )
+    eg.fit(X, Y, sensitive_features=A)
+    return Outcome(
+        "fairlearn",
+        "ExponentiatedGradient",
+        False,
+        predict=lambda Xn, An: np.asarray(eg.predict(Xn)).astype(int),
+    )
+
+
+def aif360_arm(X, Y, A, epsilon: float, delta: float) -> Outcome:
+    """Pre-processing. Reweights the sample, then fits normally; never refuses.
+
+    A deliberately different family from Fairlearn's reduction -- AIF360 also
+    wraps that same reduction, and using it would just reproduce Fairlearn's
+    numbers under another name.
+    """
+    import pandas as pd
+    from aif360.sklearn.preprocessing import Reweighing, ReweighingMeta
+    from sklearn.linear_model import LogisticRegression
+
+    frame = pd.DataFrame(X, columns=[f"f{i}" for i in range(X.shape[1])])
+    frame.index = pd.Index(A, name="A")
+    model = ReweighingMeta(
+        estimator=LogisticRegression(max_iter=1000), reweigher=Reweighing("A")
+    )
+    model.fit(frame, pd.Series(Y, index=frame.index))
+
+    def _predict(Xn, An):
+        f = pd.DataFrame(Xn, columns=[f"f{i}" for i in range(Xn.shape[1])])
+        f.index = pd.Index(An, name="A")
+        return np.asarray(model.predict(f)).astype(int)
+
+    return Outcome("aif360", "Reweighing", False, predict=_predict)
+
+
+#: Every arm, in the order the results table reports them: the two that can
+#: refuse first, then the two that cannot.
+ARMS = {
+    "fair-seldonian": fair_seldonian_arm,
+    "seldonian-toolkit": seldonian_toolkit_arm,
+    "fairlearn": fairlearn_arm,
+    "aif360": aif360_arm,
+}
