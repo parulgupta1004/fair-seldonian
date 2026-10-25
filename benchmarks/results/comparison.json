@@ -128,5 +128,9 @@
         "violated": false
       }
     ]
-  }
+  },
+  "status": "invalid",
+  "known_issues": [
+    "Historical results used thresholded Seldonian policies and sampled Fairlearn labels; invalid under the corrected probability-policy evaluation."
+  ]
 }

@@ -20,14 +20,21 @@ import numpy as np
 
 warnings.filterwarnings("ignore")
 
-#: ``(X, A) -> {0, 1}`` labels. A takes the sensitive column because some
-#: mitigators need it at prediction time.
+#: ``(X, A) -> P(predicted label = 1 | X, A)`` for the deployed policy.
+#: A deterministic classifier returns 0/1; a randomized classifier returns its
+#: positive-label probabilities. These are policy probabilities, which need not
+#: be an estimator's predicted probability of the *true* label.
 Predictor = Callable[[np.ndarray, np.ndarray], np.ndarray]
 
 
 @dataclass
 class Outcome:
-    """What one library did with one training split."""
+    """What one library did with one training split.
+
+    ``predict`` returns a one-dimensional array of positive-label probabilities.
+    Fairness and expected accuracy integrate over prediction randomization,
+    rather than drawing labels or thresholding a certified randomized policy.
+    """
 
     library: str
     method: str
@@ -74,9 +81,7 @@ def fair_seldonian_arm(X, Y, A, epsilon: float, delta: float) -> Outcome:
         "fair-seldonian",
         "QSA (opt)",
         False,
-        predict=lambda Xn, An: (
-            predict(theta, theta1, Xn).detach().numpy() > 0.5
-        ).astype(int),
+        predict=lambda Xn, An: predict(theta, theta1, Xn).detach().numpy(),
     )
 
 
@@ -126,7 +131,7 @@ def seldonian_toolkit_arm(X, Y, A, epsilon: float, delta: float) -> Outcome:
         "seldonian-toolkit",
         "SeldonianAlgorithm",
         False,
-        predict=lambda Xn, An: (model.predict(solution, Xn) > 0.5).astype(int),
+        predict=lambda Xn, An: np.asarray(model.predict(solution, Xn)),
     )
 
 
@@ -140,11 +145,22 @@ def fairlearn_arm(X, Y, A, epsilon: float, delta: float) -> Outcome:
         DemographicParity(difference_bound=epsilon),
     )
     eg.fit(X, Y, sensitive_features=A)
+
+    def _predict(Xn, An):
+        # Public mixture weights describe the same randomized policy as
+        # eg.predict(). Integrate over that policy so repeated evaluations do
+        # not introduce random draws into the measured parity gap.
+        probabilities = np.zeros(len(Xn), dtype=float)
+        for index, weight in eg.weights_.items():
+            if weight:
+                probabilities += weight * np.asarray(eg.predictors_[index].predict(Xn))
+        return probabilities
+
     return Outcome(
         "fairlearn",
         "ExponentiatedGradient",
         False,
-        predict=lambda Xn, An: np.asarray(eg.predict(Xn)).astype(int),
+        predict=_predict,
     )
 
 

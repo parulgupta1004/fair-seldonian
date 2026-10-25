@@ -10,12 +10,12 @@ each library sees exactly the same data:
 
 What gets reported per arm, over ``--seeds`` repetitions:
 
-* ``accuracy`` -- what the mitigation cost in utility;
-* ``violation`` -- the true demographic-parity gap minus epsilon, on test data,
-  averaged over the runs that returned a model. Positive means unfair;
+* ``expected_accuracy`` -- accuracy averaged over prediction randomization;
+* ``violation`` -- the test-sample demographic-parity gap minus epsilon, per
+  returned model. Positive means the test-sample gap exceeds the threshold;
 * ``violation_rate`` -- the fraction of returned models that were unfair out of
-  sample. For the certified arms this is the number that must sit at or below
-  delta; the others make no such claim;
+  sample. This conditional diagnostic is not the event the Seldonian guarantee
+  bounds; an unconditional rate including abstentions remains to be added;
 * ``abstained`` -- how often the arm declined to return a model at all.
 """
 
@@ -39,10 +39,20 @@ RESULTS = Path(__file__).resolve().parent / "results"
 
 
 def parity_gap(pred: np.ndarray, A: np.ndarray) -> float:
-    """|P(pred=1 | A=1) - P(pred=1 | A=0)| on whatever split it is given."""
+    """Between-group gap in mean positive-label probability on this split."""
     if not (A == 1).any() or not (A == 0).any():
         return float("nan")
     return abs(float(pred[A == 1].mean()) - float(pred[A == 0].mean()))
+
+
+def expected_accuracy(prob: np.ndarray, Y: np.ndarray) -> float:
+    """Expected fraction correct when labels are drawn from Bernoulli(prob).
+
+    For deterministic policies (prob is 0/1), this is ordinary accuracy. For
+    randomized policies it evaluates the same probabilities used by the parity
+    constraint, with no additional Monte Carlo noise.
+    """
+    return float(np.where(Y == 1, prob, 1 - prob).mean())
 
 
 def main() -> None:
@@ -110,14 +120,14 @@ def main() -> None:
                 # adapter is misconfigured and the test-set number means nothing.
                 train_gap = parity_gap(outcome.predict(X[tr], A[tr]), A[tr])
                 row.update(
-                    accuracy=float((pred == Y[te]).mean()),
+                    expected_accuracy=expected_accuracy(pred, Y[te]),
                     train_gap=train_gap,
                     test_gap=gap,
                     violation=gap - args.epsilon,
                     violated=bool(gap > args.epsilon),
                 )
                 print(
-                    f"  seed {seed} {name:<18} acc={row['accuracy']:.3f} "
+                    f"  seed {seed} {name:<18} exp_acc={row['expected_accuracy']:.3f} "
                     f"train_gap={train_gap:.4f} test_gap={gap:.4f} "
                     f"{'VIOLATES' if row['violated'] else 'ok':<8} {elapsed:.1f}s"
                 )
@@ -133,7 +143,9 @@ def main() -> None:
             "abstentions": sum(1 for r in rows if r.get("abstained")),
             "errors": len(errored),
             "returned_a_model": len(kept),
-            "accuracy": float(np.mean([r["accuracy"] for r in kept])) if kept else None,
+            "expected_accuracy": float(np.mean([r["expected_accuracy"] for r in kept]))
+            if kept
+            else None,
             "mean_train_gap": float(np.mean([r["train_gap"] for r in kept]))
             if kept
             else None,
@@ -171,6 +183,7 @@ def main() -> None:
             )
 
     payload = {
+        "schema_version": 2,
         "generated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "status": "preliminary" if suspect else "ok",
         "known_issues": suspect,
@@ -182,6 +195,8 @@ def main() -> None:
             "epsilon": args.epsilon,
             "delta": args.delta,
             "constraint": "demographic parity",
+            "prediction_semantics": "positive-label probability of deployed policy",
+            "accuracy_semantics": "expected accuracy over prediction randomization",
         },
         "summary": summary,
         "runs": per_arm,
@@ -194,16 +209,20 @@ def main() -> None:
         print(f"  SUSPECT ARM  {issue}")
 
     print(
-        f"\n  {'arm':<20}{'acc':>7}{'train gap':>11}{'test gap':>10}"
+        f"\n  {'arm':<20}{'exp acc':>8}{'train gap':>11}{'test gap':>10}"
         f"{'viol rate':>11}{'abstain':>9}"
     )
     for name, s in summary.items():
-        acc = f"{s['accuracy']:.3f}" if s["accuracy"] is not None else "-"
+        acc = (
+            f"{s['expected_accuracy']:.3f}"
+            if s["expected_accuracy"] is not None
+            else "-"
+        )
         tg = f"{s['mean_train_gap']:.4f}" if s["mean_train_gap"] is not None else "-"
         gap = f"{s['mean_test_gap']:.4f}" if s["mean_test_gap"] is not None else "-"
         vr = f"{s['violation_rate']:.2f}" if s["violation_rate"] is not None else "-"
         print(
-            f"  {name:<20}{acc:>7}{tg:>11}{gap:>10}{vr:>11}"
+            f"  {name:<20}{acc:>8}{tg:>11}{gap:>10}{vr:>11}"
             f"{s['abstentions']:>5}/{s['runs']}"
         )
 

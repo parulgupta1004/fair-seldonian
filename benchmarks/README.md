@@ -4,10 +4,12 @@ Compares `fair-seldonian` against the reference Seldonian Toolkit, Fairlearn and
 AIF360 on the axis that separates them: **whether the constraint still holds on
 data the algorithm never saw.**
 
-This lives outside the main package and its test suite. The libraries disagree
+This lives outside the main package. The libraries disagree
 about dependency versions badly enough to need their own environment (see
 below), and running four training algorithms over many seeds is far too slow for
-the ordinary suite.
+the ordinary suite. Small prediction and metric regression tests live in
+`tests/test_benchmark_predictions.py`; optional adapter checks run when the
+benchmark libraries are installed.
 
 ## Why this comparison and not an accuracy table
 
@@ -26,15 +28,35 @@ So the benchmark measures what that difference buys and what it costs:
 
 | Metric | What it answers |
 |---|---|
-| test accuracy | what the mitigation costs in utility |
-| true constraint value, out of sample | did the constraint actually hold on unseen data |
+| expected test accuracy | what the mitigation costs in utility |
+| estimated constraint value, out of sample | did the constraint hold on the test sample |
 | **out-of-sample violation rate** | over N seeds, how often was the deployed model unfair |
 | abstention rate | how often the certified methods declined (only they can) |
 
-The expected result — which the harness measures rather than assumes — is that
-the empirical mitigators satisfy the constraint in-sample but violate it out of
-sample well above `delta`, while the certified methods stay at or below `delta`
-and pay for it in accuracy and abstentions.
+## Prediction semantics
+
+Every adapter returns `p(x) = P(predicted label = 1 | x)` for the policy it
+deploys. Fairness is the gap between the groups' means of `p(x)`. Both Seldonian
+libraries certify these probabilities, so evaluation uses them directly.
+Thresholding at `0.5` would create a different policy: group probabilities of
+`0.49` and `0.51` have a gap of `0.02`, but thresholding creates a gap of `1.0`.
+
+Fairlearn's policy is a randomized mixture of deterministic classifiers. Its
+adapter computes the weighted positive-label probability, integrating over the
+mixture instead of drawing random predictions. The unconstrained and AIF360
+policies are deterministic; their probabilities are their `0/1` predictions.
+
+`expected_accuracy` is the mean of `p(x)` for positive true labels and `1-p(x)`
+for negative true labels. It is ordinary accuracy for deterministic policies
+and expected accuracy over the prediction randomness for randomized policies.
+It does not measure the accuracy of a thresholded Seldonian model. This
+integration removes prediction randomness; finite test-sample uncertainty
+remains.
+
+New artifacts use `schema_version: 2` and record prediction and accuracy
+semantics in `protocol`. The committed results currently use the old
+thresholded predictions and are marked `status: invalid`; their numbers cannot
+be compared with new runs.
 
 ## Environment
 
@@ -67,24 +89,22 @@ inFairness). They are irrelevant here and can be ignored.
 Results are written to `benchmarks/results/` and committed, so the documentation
 can render them without anyone re-running four training algorithms.
 
-## Known issue: the Fairlearn arm is not mitigating
+## Remaining comparison issues
 
-**Do not read the Fairlearn rows in `results/` as findings.** On Adult its
-accuracy, in-sample gap and out-of-sample gap are *identical* to the
-unconstrained baseline (0.845 / 0.1908 / 0.1764), so `ExponentiatedGradient` is
-returning the unmitigated model. That is a fault in the adapter here, not in
-Fairlearn.
+Prediction semantics have been corrected, but the comparison still needs:
 
-Ruled out so far: the gap is unchanged across `predict()`,
-`predict(random_state=0)` and a thresholded `_pmf_predict`, and unchanged at
-`eps` of 0.15, 0.05 and 0.01. The reduction converges — eight predictors — but
-to a solution that violates its own `difference_bound`. The leading suspicion is
-that taking a point prediction from the ensemble discards the randomisation the
-guarantee depends on.
+* An equivalent Fairlearn constraint: `difference_bound` limits each group's
+  deviation from the population mean, whereas this benchmark measures the gap
+  between two groups. An unchanged baseline can satisfy Fairlearn's configured
+  constraint; it is not evidence of a broken reduction or lost randomization.
+* Toolkit initialization and diagnostics that distinguish numerical failure
+  from safety rejection.
+* An unconditional violation rate across trials, including abstentions, to
+  compare with `delta`. The current `violation_rate` conditions on returning a
+  model and is not bounded by the Seldonian guarantee.
+* Full sweeps with uncertainty estimates. The committed one-seed artifacts
+  cannot establish violation probabilities.
 
-The `run.py` summary flags any arm whose in-sample gap matches the baseline, and
-writes `status: preliminary` plus a `known_issues` list into the result file, so
-a stale artifact cannot be mistaken for a clean result.
-
-The AIF360 arm, by contrast, demonstrably works: on Adult it moves the in-sample
-gap from 0.1908 to 0.0995 at a cost of 0.004 accuracy.
+These issues must be addressed before interpreting results as findings. A
+generated artifact's `status` currently detects only identical training gaps;
+it does not certify that the benchmark methodology is complete.

@@ -1,8 +1,9 @@
 {
   "generated": "2026-08-25T15:11:27+00:00",
-  "status": "preliminary",
+  "status": "invalid",
   "known_issues": [
-    "fairlearn: in-sample gap 0.1908 is identical to the unconstrained baseline, so the constraint is not being applied"
+    "fairlearn: in-sample gap 0.1908 is identical to the unconstrained baseline, so the constraint is not being applied",
+    "Historical results used thresholded Seldonian policies and sampled Fairlearn labels; invalid under the corrected probability-policy evaluation."
   ],
   "protocol": {
     "dataset": "adult",

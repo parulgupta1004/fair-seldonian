@@ -1,7 +1,9 @@
 {
   "generated": "2026-08-25T15:11:21+00:00",
-  "status": "ok",
-  "known_issues": [],
+  "status": "invalid",
+  "known_issues": [
+    "Historical results used thresholded Seldonian policies and sampled Fairlearn labels; invalid under the corrected probability-policy evaluation."
+  ],
   "protocol": {
     "dataset": "compas",
     "dataset_note": "5273 rows, 9 features, race excluded from features",
