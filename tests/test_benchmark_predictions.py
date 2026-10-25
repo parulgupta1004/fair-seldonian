@@ -64,7 +64,7 @@ def test_runner_reports_probability_policy_metrics(
     )
     run.main()
     payload = json.loads(out.read_text())
-    assert payload["schema_version"] == 2
+    assert payload["schema_version"] == 3
     assert "positive-label probability" in payload["protocol"]["prediction_semantics"]
     row = payload["runs"]["probability-policy"][0]
     assert row["test_gap"] == pytest.approx(0.02)

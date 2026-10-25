@@ -13,9 +13,11 @@ What gets reported per arm, over ``--seeds`` repetitions:
 * ``expected_accuracy`` -- accuracy averaged over prediction randomization;
 * ``violation`` -- the test-sample demographic-parity gap minus epsilon, per
   returned model. Positive means the test-sample gap exceeds the threshold;
-* ``violation_rate`` -- the fraction of returned models that were unfair out of
-  sample. This conditional diagnostic is not the event the Seldonian guarantee
-  bounds; an unconditional rate including abstentions remains to be added;
+* ``violation_rate`` -- the fraction of all trials that returned a model whose
+  test-sample gap exceeds epsilon. Abstentions stay in the denominator; the
+  rate is unavailable if any trial errors;
+* ``conditional_violation_rate`` -- the fraction of returned models whose
+  test-sample gap exceeds epsilon. This is not bounded by the Seldonian guarantee;
 * ``abstained`` -- how often the arm declined to return a model at all.
 """
 
@@ -53,6 +55,44 @@ def expected_accuracy(prob: np.ndarray, Y: np.ndarray) -> float:
     constraint, with no additional Monte Carlo noise.
     """
     return float(np.where(Y == 1, prob, 1 - prob).mean())
+
+
+def summarise_arm(name: str, rows: list[dict]) -> dict:
+    """Report both the joint violation event and the conditional diagnostic.
+
+    Abstaining is a valid algorithm outcome and contributes no violation.
+    Execution errors are missing outcomes, so an incomplete sweep cannot
+    estimate the all-trial event by treating errors as safe or discarding them.
+    Conditional metrics describe only the models actually observed.
+    """
+    kept = [r for r in rows if not r.get("abstained") and "error" not in r]
+    errors = sum("error" in r for r in rows)
+    violations = sum(bool(r["violated"]) for r in kept)
+    denominator = len(rows) if rows and not errors else None
+    timed = [r["seconds"] for r in rows if "seconds" in r]
+    return {
+        "method": name,
+        "runs": len(rows),
+        "completed_runs": len(rows) - errors,
+        "abstentions": sum(bool(r.get("abstained")) for r in rows if "error" not in r),
+        "errors": errors,
+        "returned_a_model": len(kept),
+        "violations": violations,
+        "expected_accuracy": float(np.mean([r["expected_accuracy"] for r in kept]))
+        if kept
+        else None,
+        "mean_train_gap": float(np.mean([r["train_gap"] for r in kept]))
+        if kept
+        else None,
+        "mean_test_gap": float(np.mean([r["test_gap"] for r in kept]))
+        if kept
+        else None,
+        "violation_rate": violations / denominator if denominator is not None else None,
+        "violation_rate_denominator": denominator,
+        "conditional_violation_rate": violations / len(kept) if kept else None,
+        "conditional_violation_rate_denominator": len(kept),
+        "seconds_per_run": float(np.mean(timed)) if timed else None,
+    }
 
 
 def main() -> None:
@@ -142,36 +182,7 @@ def main() -> None:
                 )
             per_arm[name].append(row)
 
-    summary = {}
-    for name, rows in per_arm.items():
-        kept = [r for r in rows if not r.get("abstained") and "error" not in r]
-        errored = [r for r in rows if "error" in r]
-        summary[name] = {
-            "method": name,
-            "runs": len(rows),
-            "abstentions": sum(1 for r in rows if r.get("abstained")),
-            "errors": len(errored),
-            "returned_a_model": len(kept),
-            "expected_accuracy": float(np.mean([r["expected_accuracy"] for r in kept]))
-            if kept
-            else None,
-            "mean_train_gap": float(np.mean([r["train_gap"] for r in kept]))
-            if kept
-            else None,
-            "mean_test_gap": float(np.mean([r["test_gap"] for r in kept]))
-            if kept
-            else None,
-            # The headline: of the models actually deployed, how many were unfair
-            # on data the algorithm never saw.
-            "violation_rate": float(np.mean([r["violated"] for r in kept]))
-            if kept
-            else None,
-            "seconds_per_run": float(
-                np.mean([r["seconds"] for r in rows if "seconds" in r])
-            )
-            if rows
-            else None,
-        }
+    summary = {name: summarise_arm(name, rows) for name, rows in per_arm.items()}
 
     # Fairlearn can legitimately keep a baseline that is already feasible.
     # Flag missed training targets per seed: averaging gaps could hide failures
@@ -187,7 +198,7 @@ def main() -> None:
             )
 
     payload = {
-        "schema_version": 2,
+        "schema_version": 3,
         "generated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "status": "incomplete"
         if any(s["errors"] for s in summary.values())
@@ -207,6 +218,13 @@ def main() -> None:
             "fairlearn_difference_bound": "epsilon * max(training group fractions)",
             "prediction_semantics": "positive-label probability of deployed policy",
             "accuracy_semantics": "expected accuracy over prediction randomization",
+            "violation_rate_semantics": (
+                "violating returned models / all trials including abstentions; "
+                "null if any trial errors"
+            ),
+            "conditional_violation_rate_semantics": (
+                "violating returned models / observed returned models"
+            ),
         },
         "summary": summary,
         "runs": per_arm,
@@ -220,7 +238,7 @@ def main() -> None:
 
     print(
         f"\n  {'arm':<20}{'exp acc':>8}{'train gap':>11}{'test gap':>10}"
-        f"{'viol rate':>11}{'abstain':>9}{'errors':>8}"
+        f"{'viol/all':>11}{'viol/ret':>11}{'abstain':>9}{'errors':>8}"
     )
     for name, s in summary.items():
         acc = (
@@ -231,8 +249,13 @@ def main() -> None:
         tg = f"{s['mean_train_gap']:.4f}" if s["mean_train_gap"] is not None else "-"
         gap = f"{s['mean_test_gap']:.4f}" if s["mean_test_gap"] is not None else "-"
         vr = f"{s['violation_rate']:.2f}" if s["violation_rate"] is not None else "-"
+        conditional = (
+            f"{s['conditional_violation_rate']:.2f}"
+            if s["conditional_violation_rate"] is not None
+            else "-"
+        )
         print(
-            f"  {name:<20}{acc:>8}{tg:>11}{gap:>10}{vr:>11}"
+            f"  {name:<20}{acc:>8}{tg:>11}{gap:>10}{vr:>11}{conditional:>11}"
             f"{s['abstentions']:>5}/{s['runs']}{s['errors']:>8}"
         )
 

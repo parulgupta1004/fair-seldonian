@@ -30,7 +30,8 @@ So the benchmark measures what that difference buys and what it costs:
 |---|---|
 | expected test accuracy | what the mitigation costs in utility |
 | estimated constraint value, out of sample | did the constraint hold on the test sample |
-| **out-of-sample violation rate** | over N seeds, how often was the deployed model unfair |
+| **all-trial violation rate** | over N seeds, how often was a model returned with a test gap above epsilon |
+| conditional violation rate | among returned models, how often was the test gap above epsilon |
 | abstention rate | how often the certified methods declined (only they can) |
 
 ## Prediction semantics
@@ -53,7 +54,7 @@ It does not measure the accuracy of a thresholded Seldonian model. This
 integration removes prediction randomness; finite test-sample uncertainty
 remains.
 
-New artifacts use `schema_version: 2` and record prediction and accuracy
+New artifacts use `schema_version: 3` and record prediction and accuracy
 semantics in `protocol`. The committed results currently use the old
 thresholded predictions and are marked `status: invalid`; their numbers cannot
 be compared with new runs.
@@ -103,6 +104,35 @@ execution error makes the sweep `status: incomplete`, and its diagnostics and
 elapsed time are retained. Full results must be regenerated after all remaining
 comparison issues are fixed.
 
+## Violation-rate denominators
+
+For `N` trials, `R` returned models, and `V` returned models whose test-sample
+gap exceeds `epsilon`, schema version 3 reports:
+
+* `violation_rate = V / N`, including abstentions in `N`.
+* `conditional_violation_rate = V / R`, with `null` when no model was returned.
+* `violations`, `violation_rate_denominator`, and
+  `conditional_violation_rate_denominator`, so the counts behind both rates
+  are explicit. The console labels these rates `viol/all` and `viol/ret`.
+
+For example, one violating model, two other returned models, and seven
+abstentions give an all-trial rate of `1/10` and a conditional rate of `1/3`.
+If every trial abstains, the all-trial rate is zero and the conditional rate
+is undefined. Accuracy and mean gaps remain conditional on returned models.
+
+An execution error is a missing outcome. If any trial errors, the all-trial
+rate and its denominator are `null` and the sweep is `incomplete`. The runner
+reports `completed_runs` and the observed conditional metrics separately;
+errors cannot dilute the headline rate or be counted as safety abstentions.
+
+The Seldonian guarantee bounds the joint event of returning a model whose
+**population** constraint is violated. It does not bound the conditional rate
+among returned models. The benchmark uses test-sample gaps to estimate that
+event; finite test-sample error and trial-count uncertainty still need to be
+accounted for before comparing results with `delta`. Older schema versions'
+`violation_rate` meant the conditional rate and must not be read as the new
+all-trial metric.
+
 ## Environment
 
 **Python 3.10.** Not a preference — `seldonian-engine` pins `matplotlib==3.5.1`,
@@ -136,12 +166,10 @@ can render them without anyone re-running four training algorithms.
 
 ## Remaining comparison issues
 
-Prediction semantics, Fairlearn's constraint, and Toolkit initialization and
-failure reporting have been corrected, but the comparison still needs:
+Prediction semantics, Fairlearn's constraint, Toolkit initialization and
+failure reporting, and violation-rate denominators have been corrected. The
+comparison still needs:
 
-* An unconditional violation rate across trials, including abstentions, to
-  compare with `delta`. The current `violation_rate` conditions on returning a
-  model and is not bounded by the Seldonian guarantee.
 * Full sweeps with uncertainty estimates. The committed one-seed artifacts
   cannot establish violation probabilities.
 
