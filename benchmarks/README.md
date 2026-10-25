@@ -133,6 +133,40 @@ accounted for before comparing results with `delta`. Older schema versions'
 `violation_rate` meant the conditional rate and must not be read as the new
 all-trial metric.
 
+## Statistical uncertainty
+
+`--alpha` (default `0.05`) controls reporting intervals at confidence
+`1-alpha`; it is separate from the algorithm's safety parameter `delta`.
+The summary reports two-sided Clopper-Pearson intervals for all-trial and
+conditional violation rates, and for the abstention rate. Missing or incomplete
+all-trial estimates also have `null` intervals. The console displays the
+all-trial interval alongside each arm's summary.
+
+Zero violations in 20 trials gives a 95% interval of `[0, 0.1684]`, which cannot
+resolve a `delta=0.05` target. At zero violations, the upper endpoint is
+`1-(alpha/2)**(1/N)`. With the defaults, at least 72 trials are needed to bring
+it below `delta`; 100 trials give an upper endpoint of about `0.0362`. This is
+a planning minimum, not sufficient evidence for every observed result. Runs
+below that minimum, including smoke runs, are marked `preliminary` and record
+an insufficient-trials issue. The default sweep now uses 100 trials.
+
+Each returned model also has a `test_gap_interval` from bounded Hoeffding
+intervals for the two groups, and a `test_gap_assessment` of `above_epsilon`,
+`below_epsilon`, or `unresolved`. The console shows that assessment. These
+intervals assume the trained policy is independent of an IID test sample;
+they are per-model intervals, not simultaneous coverage over all seeds and
+arms. Prediction or evaluation failures count as execution errors.
+
+The point-estimate `violated` flag still counts whether the **observed** test
+gap exceeds epsilon. Its binomial interval describes that repeated-split test
+event, not the unobserved population constraint. Trials currently reuse one
+fixed dataset, so the intervals across trials describe the random-split
+protocol conditional on that dataset. Fresh independent training samples and
+an independent evaluation population are needed for population-level studies.
+Current real-data preprocessing uses held-out feature information, so its gap
+intervals are nominal diagnostics until preprocessing is fixed. These outputs
+must not be interpreted as proving the Seldonian guarantee.
+
 ## Environment
 
 **Python 3.10.** Not a preference — `seldonian-engine` pins `matplotlib==3.5.1`,
@@ -158,7 +192,7 @@ inFairness). They are irrelevant here and can be ignored.
 
 ```bash
 .venv-bench/bin/python -m benchmarks.run --smoke      # one seed, sanity check
-.venv-bench/bin/python -m benchmarks.run --seeds 20   # the real thing
+.venv-bench/bin/python -m benchmarks.run --seeds 100  # exploratory repeated-split sweep
 ```
 
 Results are written to `benchmarks/results/` and committed, so the documentation
@@ -167,12 +201,18 @@ can render them without anyone re-running four training algorithms.
 ## Remaining comparison issues
 
 Prediction semantics, Fairlearn's constraint, Toolkit initialization and
-failure reporting, and violation-rate denominators have been corrected. The
-comparison still needs:
+failure reporting, violation-rate denominators, and uncertainty reporting
+have been corrected. The comparison still needs:
 
-* Full sweeps with uncertainty estimates. The committed one-seed artifacts
-  cannot establish violation probabilities.
+* Fit preprocessing independently of held-out data, including the safety
+  split of each certified method.
+* A reproducible clean benchmark environment and recorded package versions.
+* Fresh synthetic training trials and independent evaluation samples for
+  population-level claims; real-data split results have a narrower scope.
+* Full sweeps after these fixes. The committed one-seed artifacts remain
+  invalid and cannot establish violation probabilities.
 
 These issues must be addressed before interpreting results as findings. A
-generated artifact's `status` detects execution errors and missed Fairlearn targets;
+generated artifact's `status` detects execution errors, missed Fairlearn targets,
+and inadequate trial resolution;
 it does not certify that the benchmark methodology is complete.

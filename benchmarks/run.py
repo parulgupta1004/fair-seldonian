@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import time
 import warnings
 from datetime import datetime, timezone
@@ -57,7 +58,41 @@ def expected_accuracy(prob: np.ndarray, Y: np.ndarray) -> float:
     return float(np.where(Y == 1, prob, 1 - prob).mean())
 
 
-def summarise_arm(name: str, rows: list[dict]) -> dict:
+def parity_gap_interval(prob: np.ndarray, A: np.ndarray, alpha: float) -> list[float]:
+    """Hoeffding interval for the population gap under independent sampling.
+
+    Two-sided group intervals each use alpha/2; their union covers the signed
+    difference, and taking its absolute value gives this interval. This is a
+    per-model diagnostic, not simultaneous coverage across the entire sweep.
+    """
+    prob = np.asarray(prob)
+    A = np.asarray(A)
+    if prob.ndim != 1 or A.shape != prob.shape:
+        raise ValueError(
+            "predictions and groups must be matching one-dimensional arrays"
+        )
+    if not np.isfinite(prob).all() or np.any((prob < -1e-12) | (prob > 1 + 1e-12)):
+        raise ValueError("policy probabilities must be finite and in [0, 1]")
+    if not np.array_equal(np.unique(A), [0, 1]):
+        raise ValueError("test evaluation requires both binary groups 0 and 1")
+    prob = prob.clip(0, 1)
+    width = sum(
+        math.sqrt(math.log(4 / alpha) / (2 * np.sum(A == group))) for group in (0, 1)
+    )
+    gap = parity_gap(prob, A)
+    return [max(0.0, gap - width), min(1.0, gap + width)]
+
+
+def minimum_zero_violation_trials(delta: float, alpha: float) -> int:
+    """Trials needed for the two-sided binomial upper endpoint to be <= delta.
+
+    At zero violations that endpoint is 1 - (alpha/2)**(1/n). This is a planning
+    minimum, not a promise of adequate precision when violations are observed.
+    """
+    return math.ceil(math.log(alpha / 2) / math.log1p(-delta))
+
+
+def summarise_arm(name: str, rows: list[dict], alpha: float = 0.05) -> dict:
     """Report both the joint violation event and the conditional diagnostic.
 
     Abstaining is a valid algorithm outcome and contributes no violation.
@@ -65,16 +100,19 @@ def summarise_arm(name: str, rows: list[dict]) -> dict:
     estimate the all-trial event by treating errors as safe or discarding them.
     Conditional metrics describe only the models actually observed.
     """
+    from fair_seldonian.experiments.results import clopper_pearson
+
     kept = [r for r in rows if not r.get("abstained") and "error" not in r]
     errors = sum("error" in r for r in rows)
     violations = sum(bool(r["violated"]) for r in kept)
     denominator = len(rows) if rows and not errors else None
+    abstentions = sum(bool(r.get("abstained")) for r in rows if "error" not in r)
     timed = [r["seconds"] for r in rows if "seconds" in r]
     return {
         "method": name,
         "runs": len(rows),
         "completed_runs": len(rows) - errors,
-        "abstentions": sum(bool(r.get("abstained")) for r in rows if "error" not in r),
+        "abstentions": abstentions,
         "errors": errors,
         "returned_a_model": len(kept),
         "violations": violations,
@@ -89,8 +127,22 @@ def summarise_arm(name: str, rows: list[dict]) -> dict:
         else None,
         "violation_rate": violations / denominator if denominator is not None else None,
         "violation_rate_denominator": denominator,
+        "violation_rate_ci": list(clopper_pearson(violations, denominator, alpha))
+        if denominator is not None
+        else None,
         "conditional_violation_rate": violations / len(kept) if kept else None,
         "conditional_violation_rate_denominator": len(kept),
+        "conditional_violation_rate_ci": list(
+            clopper_pearson(violations, len(kept), alpha)
+        )
+        if kept
+        else None,
+        "abstention_rate": abstentions / denominator
+        if denominator is not None
+        else None,
+        "abstention_rate_ci": list(clopper_pearson(abstentions, denominator, alpha))
+        if denominator is not None
+        else None,
         "seconds_per_run": float(np.mean(timed)) if timed else None,
     }
 
@@ -98,14 +150,31 @@ def summarise_arm(name: str, rows: list[dict]) -> dict:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--dataset", default="compas", choices=sorted(LOADERS))
-    ap.add_argument("--seeds", type=int, default=20)
+    ap.add_argument("--seeds", type=int, default=100)
     ap.add_argument("--epsilon", type=float, default=0.15)
     ap.add_argument("--delta", type=float, default=0.05)
-    ap.add_argument("--smoke", action="store_true", help="one seed, small n")
+    ap.add_argument(
+        "--alpha",
+        type=float,
+        default=0.05,
+        help="uncertainty interval error probability",
+    )
+    ap.add_argument(
+        "--smoke", action="store_true", help="one seed; not an evidence run"
+    )
     ap.add_argument("--out", default=str(RESULTS / "comparison.json"))
     args = ap.parse_args()
     if args.smoke:
         args.seeds = 1
+    if args.seeds < 1:
+        ap.error("--seeds must be positive")
+    if not 0 < args.delta < 1:
+        ap.error("--delta must be in (0, 1)")
+    if not 0 < args.alpha < 1:
+        ap.error("--alpha must be in (0, 1)")
+    if not np.isfinite(args.epsilon) or args.epsilon < 0:
+        ap.error("--epsilon must be finite and nonnegative")
+    minimum_trials = minimum_zero_violation_trials(args.delta, args.alpha)
 
     data = LOADERS[args.dataset]()
     print(
@@ -134,6 +203,11 @@ def main() -> None:
             started = time.perf_counter()
             try:
                 outcome = arm(X[tr], Y[tr], A[tr], args.epsilon, args.delta)
+                if not outcome.abstained:
+                    pred = outcome.predict(X[te], A[te])
+                    gap_interval = parity_gap_interval(pred, A[te], args.alpha)
+                    gap = parity_gap(pred, A[te])
+                    train_gap = parity_gap(outcome.predict(X[tr], A[tr]), A[tr])
             except Exception as exc:  # noqa: BLE001 - record, do not abort the sweep
                 per_arm[name].append(
                     {
@@ -162,27 +236,32 @@ def main() -> None:
                     f"({outcome.note})  {elapsed:.1f}s"
                 )
             else:
-                pred = outcome.predict(X[te], A[te])
-                gap = parity_gap(pred, A[te])
                 # Measure achieved training disparity separately from test
                 # disparity. Reweighing does not enforce epsilon; Fairlearn
                 # targets it but its approximate optimizer can miss it.
-                train_gap = parity_gap(outcome.predict(X[tr], A[tr]), A[tr])
                 row.update(
                     expected_accuracy=expected_accuracy(pred, Y[te]),
                     train_gap=train_gap,
                     test_gap=gap,
+                    test_gap_interval=gap_interval,
+                    test_gap_assessment="above_epsilon"
+                    if gap_interval[0] > args.epsilon
+                    else "below_epsilon"
+                    if gap_interval[1] <= args.epsilon
+                    else "unresolved",
                     violation=gap - args.epsilon,
                     violated=bool(gap > args.epsilon),
                 )
                 print(
                     f"  seed {seed} {name:<18} exp_acc={row['expected_accuracy']:.3f} "
                     f"train_gap={train_gap:.4f} test_gap={gap:.4f} "
-                    f"{'VIOLATES' if row['violated'] else 'ok':<8} {elapsed:.1f}s"
+                    f"{row['test_gap_assessment']:<13} {elapsed:.1f}s"
                 )
             per_arm[name].append(row)
 
-    summary = {name: summarise_arm(name, rows) for name, rows in per_arm.items()}
+    summary = {
+        name: summarise_arm(name, rows, args.alpha) for name, rows in per_arm.items()
+    }
 
     # Fairlearn can legitimately keep a baseline that is already feasible.
     # Flag missed training targets per seed: averaging gaps could hide failures
@@ -197,15 +276,22 @@ def main() -> None:
                 "the empirical optimization target was not met"
             )
 
+    issues = list(suspect)
+    if args.seeds < minimum_trials:
+        issues.append(
+            f"insufficient trials: {args.seeds} planned; at least {minimum_trials} "
+            f"needed for a {(1 - args.alpha):.0%} interval upper bound <= delta "
+            "even with zero violations"
+        )
     payload = {
         "schema_version": 3,
         "generated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "status": "incomplete"
         if any(s["errors"] for s in summary.values())
         else "preliminary"
-        if suspect
+        if issues
         else "ok",
-        "known_issues": suspect,
+        "known_issues": issues,
         "protocol": {
             "dataset": data.name,
             "dataset_note": data.note,
@@ -213,6 +299,21 @@ def main() -> None:
             "seeds": args.seeds,
             "epsilon": args.epsilon,
             "delta": args.delta,
+            "alpha": args.alpha,
+            "confidence_level": 1 - args.alpha,
+            "run_kind": "smoke" if args.smoke else "sweep",
+            "minimum_zero_violation_trials": minimum_trials,
+            "sampling_scope": "random splits of one fixed dataset",
+            "evidence_scope": (
+                "test-sample events; not validation of population guarantees"
+            ),
+            "rate_interval_method": (
+                "two-sided Clopper-Pearson for the repeated-split test event"
+            ),
+            "gap_interval_method": (
+                "per-model Hoeffding; assumes an independent IID test sample"
+            ),
+            "timing_semantics": "training and probability evaluation",
             "constraint": "demographic parity",
             "constraint_expression": "abs(mean(p | A=1) - mean(p | A=0)) <= epsilon",
             "fairlearn_difference_bound": "epsilon * max(training group fractions)",
@@ -233,8 +334,8 @@ def main() -> None:
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(payload, indent=2, allow_nan=False) + "\n")
     print(f"\nwrote {out}")
-    for issue in suspect:
-        print(f"  SUSPECT ARM  {issue}")
+    for issue in issues:
+        print(f"  ISSUE  {issue}")
 
     print(
         f"\n  {'arm':<20}{'exp acc':>8}{'train gap':>11}{'test gap':>10}"
@@ -258,6 +359,12 @@ def main() -> None:
             f"  {name:<20}{acc:>8}{tg:>11}{gap:>10}{vr:>11}{conditional:>11}"
             f"{s['abstentions']:>5}/{s['runs']}{s['errors']:>8}"
         )
+        if s["violation_rate_ci"] is not None:
+            lo, hi = s["violation_rate_ci"]
+            print(
+                f"    {(1 - args.alpha):.0%} interval for viol/all: "
+                f"[{lo:.4f}, {hi:.4f}]"
+            )
 
 
 if __name__ == "__main__":

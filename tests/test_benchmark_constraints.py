@@ -83,7 +83,10 @@ def test_runner_checks_fairlearn_target_instead_of_baseline_equality(
     )
     run.main()
     payload = json.loads(out.read_text())
-    assert (payload["status"] == "preliminary") == flagged
-    assert len(payload["known_issues"]) == int(flagged)
+    assert payload["status"] == "preliminary"  # One seed has inadequate resolution.
+    target_issues = [
+        issue for issue in payload["known_issues"] if issue.startswith("fairlearn:")
+    ]
+    assert len(target_issues) == int(flagged)
     if flagged:
-        assert "fairlearn: seed 0" in payload["known_issues"][0]
+        assert "fairlearn: seed 0" in target_issues[0]
