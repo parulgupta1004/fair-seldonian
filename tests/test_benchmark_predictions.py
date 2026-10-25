@@ -82,7 +82,18 @@ def test_toolkit_adapter_preserves_model_probabilities(
     from seldonian.seldonian_algorithm import SeldonianAlgorithm
 
     solution = np.array([0.0, np.log(0.51 / 0.49)])  # Intercept first.
-    monkeypatch.setattr(SeldonianAlgorithm, "run", lambda self: (True, solution))
+
+    def fixed_candidate(self, **kwargs):
+        self.cs_has_been_run = True
+        self.cs_result = {
+            "candidate_solution": solution,
+            "f_vals": [0.69],
+            "g_vals": [[-0.13]],
+            "best_g": [-0.13],
+        }
+        return solution
+
+    monkeypatch.setattr(SeldonianAlgorithm, "run_candidate_selection", fixed_candidate)
     A = np.tile([0, 1], 50)
     X = (2 * A - 1).reshape(-1, 1).astype(float)
     outcome = adapters.seldonian_toolkit_arm(X, A, A, epsilon=0.15, delta=0.05)

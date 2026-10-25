@@ -77,6 +77,32 @@ numerical tolerance) as preliminary, including the seed. A baseline that
 already satisfies the target can legitimately remain unchanged. AIF360
 Reweighing does not enforce an `epsilon` target and is not subject to this check.
 
+## Toolkit initialization and failures
+
+The Toolkit adapter supplies a logistic-regression initializer that Toolkit
+fits using only its candidate split (40% of the training rows). The intercept
+comes first in Toolkit's parameter vector. Its remaining optimizer settings
+retain the reference defaults: Adam, 200 iterations, and the default step sizes.
+The safety split remains separate and is used only for certification.
+
+Zero initialization gives every row the same probability, which can produce
+undefined gradients in Toolkit's variance-based bounds. The adapter records
+initializer success, iterations completed, whether the optimizer trajectory
+was finite, candidate and safety bounds, and warnings in each run's
+`diagnostics`. An initializer failure cannot silently fall back to zero.
+
+A finite candidate rejected by the safety test is an abstention with
+`failure_mode: safety_test_rejected`. Initializer failures, non-finite
+optimization, and missing or invalid safety results are execution errors with
+separate failure modes. An infinite positive safety bound rejects the model;
+an undefined bound cannot certify it. Non-finite bounds are represented by
+`null` plus `safety_bound_state`, rather than nonstandard JSON numbers.
+
+Errors count separately from abstentions in the table and artifact. Any
+execution error makes the sweep `status: incomplete`, and its diagnostics and
+elapsed time are retained. Full results must be regenerated after all remaining
+comparison issues are fixed.
+
 ## Environment
 
 **Python 3.10.** Not a preference — `seldonian-engine` pins `matplotlib==3.5.1`,
@@ -110,11 +136,9 @@ can render them without anyone re-running four training algorithms.
 
 ## Remaining comparison issues
 
-Prediction semantics and Fairlearn's constraint have been corrected, but the
-comparison still needs:
+Prediction semantics, Fairlearn's constraint, and Toolkit initialization and
+failure reporting have been corrected, but the comparison still needs:
 
-* Toolkit initialization and diagnostics that distinguish numerical failure
-  from safety rejection.
 * An unconditional violation rate across trials, including abstentions, to
   compare with `delta`. The current `violation_rate` conditions on returning a
   model and is not bounded by the Seldonian guarantee.
@@ -122,5 +146,5 @@ comparison still needs:
   cannot establish violation probabilities.
 
 These issues must be addressed before interpreting results as findings. A
-generated artifact's `status` currently detects only missed Fairlearn targets;
+generated artifact's `status` detects execution errors and missed Fairlearn targets;
 it does not certify that the benchmark methodology is complete.

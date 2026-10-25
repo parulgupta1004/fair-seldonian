@@ -13,7 +13,7 @@ readable.
 from __future__ import annotations
 
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable
 
 import numpy as np
@@ -41,6 +41,24 @@ class Outcome:
     abstained: bool
     predict: Predictor | None = None
     note: str = ""
+    diagnostics: dict = field(default_factory=dict)
+
+
+class BenchmarkRunError(RuntimeError):
+    """An execution failure, carrying diagnostics for the result artifact."""
+
+    def __init__(self, failure_mode: str, diagnostics: dict) -> None:
+        super().__init__(failure_mode)
+        self.failure_mode = failure_mode
+        self.diagnostics = diagnostics
+
+
+def _toolkit_initial_solution(model, X: np.ndarray, Y: np.ndarray) -> np.ndarray:
+    """Fit on the candidate split; Toolkit places the intercept first."""
+    from sklearn.linear_model import LogisticRegression
+
+    fit = LogisticRegression(max_iter=1000).fit(X, Y)
+    return np.concatenate([fit.intercept_, fit.coef_[0]])
 
 
 def unconstrained_arm(X, Y, A, epsilon: float, delta: float) -> Outcome:
@@ -114,6 +132,19 @@ def seldonian_toolkit_arm(X, Y, A, epsilon: float, delta: float) -> Outcome:
     tree.build_tree(f"abs((PR | [A1]) - (PR | [A0])) - {epsilon}")
 
     model = BinaryLogisticRegressionModel()
+    initialization = {}
+
+    def initialize(candidate_model, candidate_X, candidate_Y):
+        # Toolkit catches initializer exceptions and falls back to zero. Track
+        # this explicitly so that fallback cannot silently become a finding.
+        try:
+            theta = _toolkit_initial_solution(candidate_model, candidate_X, candidate_Y)
+        except Exception as exc:
+            initialization["error"] = f"{type(exc).__name__}: {exc}"
+            raise
+        initialization["succeeded"] = True
+        return theta
+
     spec = SupervisedSpec(
         dataset=dataset,
         model=model,
@@ -121,17 +152,87 @@ def seldonian_toolkit_arm(X, Y, A, epsilon: float, delta: float) -> Outcome:
         sub_regime="classification",
         frac_data_in_safety=0.6,
         primary_objective=objectives.binary_logistic_loss,
+        initial_solution_fn=initialize,
     )
-    passed, solution = SeldonianAlgorithm(spec).run()
-    if passed is not True:
-        return Outcome(
-            "seldonian-toolkit", "SeldonianAlgorithm", True, note=str(solution)
+    # Preserve the reference defaults while disabling per-epoch console output.
+    spec.optimization_hyperparams = dict(spec.optimization_hyperparams, verbose=False)
+    algorithm = SeldonianAlgorithm(spec)
+    run_error = None
+    with warnings.catch_warnings(record=True) as captured:
+        warnings.simplefilter("always")
+        try:
+            passed, solution = algorithm.run()
+        except Exception as exc:
+            run_error = exc
+
+    cs = algorithm.get_cs_result() if algorithm.cs_has_been_run else {}
+    trajectory = [
+        np.asarray(cs.get(key, []))
+        for key in ("f_vals", "g_vals", "lamb_vals", "L_vals")
+    ]
+    finite_trajectory = all(np.isfinite(values).all() for values in trajectory)
+    best_g = cs.get("best_g")
+    candidate_bound = (
+        float(np.max(best_g))
+        if best_g is not None and np.size(best_g) and np.isfinite(best_g).all()
+        else None
+    )
+    diagnostics = {
+        "initialization": "candidate_logistic_regression",
+        "initialization_succeeded": bool(initialization.get("succeeded")),
+        "optimizer_iterations": len(cs.get("f_vals", [])),
+        "optimizer_iteration_budget": spec.optimization_hyperparams["num_iters"],
+        "optimizer_trajectory_finite": bool(finite_trajectory),
+        "candidate_upper_bound": candidate_bound,
+        "safety_test_ran": bool(algorithm.st_has_been_run),
+        "warnings": list(dict.fromkeys(str(w.message) for w in captured)),
+    }
+    if not initialization.get("succeeded"):
+        diagnostics["initialization_error"] = initialization.get(
+            "error", "initializer was not called"
         )
+        raise BenchmarkRunError("initialization_failed", diagnostics)
+    if run_error is not None:
+        diagnostics["exception"] = f"{type(run_error).__name__}: {run_error}"
+        raise BenchmarkRunError("toolkit_execution_error", diagnostics) from run_error
+    if not finite_trajectory:
+        raise BenchmarkRunError("optimizer_numerical_failure", diagnostics)
+    candidate = cs.get("candidate_solution")
+    if isinstance(candidate, str) or candidate is None:
+        raise BenchmarkRunError("candidate_selection_failed", diagnostics)
+    if not np.isfinite(candidate).all():
+        raise BenchmarkRunError("optimizer_numerical_failure", diagnostics)
+    if not algorithm.st_has_been_run:
+        raise BenchmarkRunError("safety_test_not_run", diagnostics)
+    upper_bound = float(next(iter(algorithm.get_st_upper_bounds().values())))
+    diagnostics["safety_upper_bound"] = (
+        upper_bound if np.isfinite(upper_bound) else None
+    )
+    diagnostics["safety_bound_state"] = (
+        "finite"
+        if np.isfinite(upper_bound)
+        else "positive_infinity"
+        if upper_bound == np.inf
+        else "invalid"
+    )
+    if np.isnan(upper_bound) or upper_bound == -np.inf:
+        raise BenchmarkRunError("safety_numerical_failure", diagnostics)
+    if not bool(passed) or upper_bound > 0:
+        return Outcome(
+            "seldonian-toolkit",
+            "SeldonianAlgorithm",
+            True,
+            note="safety_test_rejected",
+            diagnostics=diagnostics,
+        )
+    if isinstance(solution, str) or not np.isfinite(solution).all():
+        raise BenchmarkRunError("optimizer_numerical_failure", diagnostics)
     return Outcome(
         "seldonian-toolkit",
         "SeldonianAlgorithm",
         False,
         predict=lambda Xn, An: np.asarray(model.predict(solution, Xn)),
+        diagnostics=diagnostics,
     )
 
 

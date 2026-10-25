@@ -96,7 +96,13 @@ def main() -> None:
                 outcome = arm(X[tr], Y[tr], A[tr], args.epsilon, args.delta)
             except Exception as exc:  # noqa: BLE001 - record, do not abort the sweep
                 per_arm[name].append(
-                    {"seed": seed, "error": f"{type(exc).__name__}: {exc}"[:200]}
+                    {
+                        "seed": seed,
+                        "error": f"{type(exc).__name__}: {exc}"[:200],
+                        "failure_mode": getattr(exc, "failure_mode", "execution_error"),
+                        "diagnostics": getattr(exc, "diagnostics", {}),
+                        "seconds": time.perf_counter() - started,
+                    }
                 )
                 print(f"  seed {seed} {name:<18} ERROR {type(exc).__name__}")
                 continue
@@ -106,8 +112,11 @@ def main() -> None:
                 "abstained": outcome.abstained,
                 "seconds": elapsed,
             }
+            if outcome.diagnostics:
+                row["diagnostics"] = outcome.diagnostics
             if outcome.abstained:
                 row["note"] = outcome.note
+                row["failure_mode"] = outcome.note
                 print(
                     f"  seed {seed} {name:<18} abstained "
                     f"({outcome.note})  {elapsed:.1f}s"
@@ -180,7 +189,11 @@ def main() -> None:
     payload = {
         "schema_version": 2,
         "generated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "status": "preliminary" if suspect else "ok",
+        "status": "incomplete"
+        if any(s["errors"] for s in summary.values())
+        else "preliminary"
+        if suspect
+        else "ok",
         "known_issues": suspect,
         "protocol": {
             "dataset": data.name,
@@ -200,14 +213,14 @@ def main() -> None:
     }
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(payload, indent=2) + "\n")
+    out.write_text(json.dumps(payload, indent=2, allow_nan=False) + "\n")
     print(f"\nwrote {out}")
     for issue in suspect:
         print(f"  SUSPECT ARM  {issue}")
 
     print(
         f"\n  {'arm':<20}{'exp acc':>8}{'train gap':>11}{'test gap':>10}"
-        f"{'viol rate':>11}{'abstain':>9}"
+        f"{'viol rate':>11}{'abstain':>9}{'errors':>8}"
     )
     for name, s in summary.items():
         acc = (
@@ -220,7 +233,7 @@ def main() -> None:
         vr = f"{s['violation_rate']:.2f}" if s["violation_rate"] is not None else "-"
         print(
             f"  {name:<20}{acc:>8}{tg:>11}{gap:>10}{vr:>11}"
-            f"{s['abstentions']:>5}/{s['runs']}"
+            f"{s['abstentions']:>5}/{s['runs']}{s['errors']:>8}"
         )
 
 
