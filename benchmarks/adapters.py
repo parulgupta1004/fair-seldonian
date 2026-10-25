@@ -135,14 +135,30 @@ def seldonian_toolkit_arm(X, Y, A, epsilon: float, delta: float) -> Outcome:
     )
 
 
+def fairlearn_difference_bound(A: np.ndarray, epsilon: float) -> float:
+    """Translate a two-group pairwise gap into Fairlearn's population gap.
+
+    If group fractions are w0 and w1 and their positive rates are r0 and r1,
+    the overall rate is w0*r0 + w1*r1. The largest group-to-overall deviation
+    is max(w0, w1)*abs(r1-r0). Thus this bound gives exactly the same feasible
+    policies as the benchmark's pairwise bound, including imbalanced groups.
+    """
+    A = np.asarray(A)
+    if A.ndim != 1 or not np.array_equal(np.unique(A), [0, 1]):
+        raise ValueError("Fairlearn pairwise comparison requires both groups 0 and 1")
+    if not np.isfinite(epsilon) or epsilon < 0:
+        raise ValueError("epsilon must be finite and nonnegative")
+    return float(epsilon * max(np.mean(A == 0), np.mean(A == 1)))
+
+
 def fairlearn_arm(X, Y, A, epsilon: float, delta: float) -> Outcome:
-    """In-processing reduction. Bounds the disparity it sees; never refuses."""
+    """Reduction targeting the same pairwise training gap; never refuses."""
     from fairlearn.reductions import DemographicParity, ExponentiatedGradient
     from sklearn.linear_model import LogisticRegression
 
     eg = ExponentiatedGradient(
         LogisticRegression(max_iter=1000),
-        DemographicParity(difference_bound=epsilon),
+        DemographicParity(difference_bound=fairlearn_difference_bound(A, epsilon)),
     )
     eg.fit(X, Y, sensitive_features=A)
 

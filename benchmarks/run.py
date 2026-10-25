@@ -115,9 +115,9 @@ def main() -> None:
             else:
                 pred = outcome.predict(X[te], A[te])
                 gap = parity_gap(pred, A[te])
-                # Also on the data it trained on. The empirical mitigators are
-                # supposed to satisfy the constraint here; if they do not, the
-                # adapter is misconfigured and the test-set number means nothing.
+                # Measure achieved training disparity separately from test
+                # disparity. Reweighing does not enforce epsilon; Fairlearn
+                # targets it but its approximate optimizer can miss it.
                 train_gap = parity_gap(outcome.predict(X[tr], A[tr]), A[tr])
                 row.update(
                     expected_accuracy=expected_accuracy(pred, Y[te]),
@@ -164,22 +164,17 @@ def main() -> None:
             else None,
         }
 
-    # An arm whose in-sample gap matches the unconstrained baseline is not
-    # mitigating at all -- that is a broken adapter, not a finding about the
-    # library. Record it in the artifact so a stale result file cannot be read
-    # as a claim.
-    base = summary.get("unconstrained", {})
+    # Fairlearn can legitimately keep a baseline that is already feasible.
+    # Flag missed training targets per seed: averaging gaps could hide failures
+    # behind other seeds that achieved smaller gaps. Do not infer an adapter
+    # fault; the reduction's optimization is approximate.
     suspect = []
-    for name, s in summary.items():
-        if name == "unconstrained" or s["mean_train_gap"] is None:
-            continue
-        if (
-            base.get("mean_train_gap")
-            and abs(s["mean_train_gap"] - base["mean_train_gap"]) < 1e-6
-        ):
+    for row in per_arm.get("fairlearn", []):
+        if row.get("train_gap", 0.0) > args.epsilon + 1e-6:
             suspect.append(
-                f"{name}: in-sample gap {s['mean_train_gap']:.4f} is identical to the "
-                "unconstrained baseline, so the constraint is not being applied"
+                f"fairlearn: seed {row['seed']} training pairwise gap "
+                f"{row['train_gap']:.6f} exceeds epsilon {args.epsilon:g}; "
+                "the empirical optimization target was not met"
             )
 
     payload = {
@@ -195,6 +190,8 @@ def main() -> None:
             "epsilon": args.epsilon,
             "delta": args.delta,
             "constraint": "demographic parity",
+            "constraint_expression": "abs(mean(p | A=1) - mean(p | A=0)) <= epsilon",
+            "fairlearn_difference_bound": "epsilon * max(training group fractions)",
             "prediction_semantics": "positive-label probability of deployed policy",
             "accuracy_semantics": "expected accuracy over prediction randomization",
         },

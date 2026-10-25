@@ -58,6 +58,25 @@ semantics in `protocol`. The committed results currently use the old
 thresholded predictions and are marked `status: invalid`; their numbers cannot
 be compared with new runs.
 
+## Equivalent Fairlearn constraint
+
+The benchmark bounds the pairwise gap `abs(r1 - r0) <= epsilon`, where `rg` is
+the mean positive-label probability in group `g`. Fairlearn's
+`DemographicParity(difference_bound=b)` bounds each group's deviation from the
+overall population mean instead.
+
+For training group fractions `w0` and `w1`, the largest group-to-population
+deviation is `max(w0, w1) * abs(r1 - r0)`. The adapter therefore sets
+`b = epsilon * max(w0, w1)` using only the training split. This is an exact
+conversion for two groups: balanced groups use `epsilon / 2`, while a 90/10
+split uses `0.9 * epsilon`. Splits must contain both binary groups.
+
+Fairlearn's optimizer is approximate. The runner records each returned model's
+achieved training gap and flags a missed pairwise target (beyond a `1e-6`
+numerical tolerance) as preliminary, including the seed. A baseline that
+already satisfies the target can legitimately remain unchanged. AIF360
+Reweighing does not enforce an `epsilon` target and is not subject to this check.
+
 ## Environment
 
 **Python 3.10.** Not a preference — `seldonian-engine` pins `matplotlib==3.5.1`,
@@ -91,12 +110,9 @@ can render them without anyone re-running four training algorithms.
 
 ## Remaining comparison issues
 
-Prediction semantics have been corrected, but the comparison still needs:
+Prediction semantics and Fairlearn's constraint have been corrected, but the
+comparison still needs:
 
-* An equivalent Fairlearn constraint: `difference_bound` limits each group's
-  deviation from the population mean, whereas this benchmark measures the gap
-  between two groups. An unchanged baseline can satisfy Fairlearn's configured
-  constraint; it is not evidence of a broken reduction or lost randomization.
 * Toolkit initialization and diagnostics that distinguish numerical failure
   from safety rejection.
 * An unconditional violation rate across trials, including abstentions, to
@@ -106,5 +122,5 @@ Prediction semantics have been corrected, but the comparison still needs:
   cannot establish violation probabilities.
 
 These issues must be addressed before interpreting results as findings. A
-generated artifact's `status` currently detects only identical training gaps;
+generated artifact's `status` currently detects only missed Fairlearn targets;
 it does not certify that the benchmark methodology is complete.
