@@ -48,31 +48,26 @@ class SeldonianConfig:
     :param inequality: concentration inequality used for the confidence bound.
     :param constraint: the postfix constraint string (see above).
     :param candidate_ratio: fraction of data used to pick the candidate solution.
-    :param max_iter: iteration cap handed to the optimizer; epochs for ``"adam"``.
+    :param max_iter: iteration cap handed to the optimizer. Adam shares this
+        budget across its two phases.
     :param optimizer: how candidate selection searches. Any method name SciPy's
         ``minimize`` accepts, or ``"adam"`` for the gradient path.
 
-        The default, Powell, is derivative-free. It does not scale: on a
-        50-feature problem it terminates after three iterations and returns a
-        model with eight times the log loss of the unconstrained fit -- it is
-        not so much optimizing as stopping.
+        The default, Powell, is derivative-free. The experimental ``"adam"``
+        optimizer first tries to reduce the predicted safety bound, then
+        improves log loss while penalizing violations. It keeps the best
+        feasible iterate seen in either phase. The independent safety test
+        determines whether the chosen candidate is certified.
 
-        ``"adam"`` differentiates through the bound instead, and fits far
-        better: 0.46 log loss against Powell's 7.40 on the same problem.
-
-        **It is experimental and not yet a replacement.** On that same problem
-        it converges just outside the feasible set -- bound +0.008, where <= 0
-        is required -- so it returns no solution where Powell returns a poor
-        one. Neither raising the penalty (Adam normalises by gradient RMS, so it
-        is scale-invariant) nor aiming at a margin inside the boundary has
-        fixed that. It also cannot be used with ``seldonian_type="affine"``,
-        whose bound returns a float and so carries no gradient.
+        Adam requires a differentiable bound. The affine variant returns a
+        float and is supported by the derivative-free optimizers.
 
     :param learning_rate: step size for ``"adam"``. Ignored otherwise.
 
     :param penalty: weight on the constraint violation in candidate selection.
-        Candidate selection minimises ``log_loss + penalty * max(0, u)`` where ``u``
-        is the predicted upper bound on the constraint.
+        The SciPy optimizers minimise ``log_loss + penalty * max(0, u)``, where
+        ``u`` is the predicted upper bound on the constraint. Adam adds a small
+        margin to ``u`` during its descent phase.
 
         A continuous penalty matters more than it looks. The tempting alternative
         is a hard barrier - return some large constant plus ``u`` when infeasible
