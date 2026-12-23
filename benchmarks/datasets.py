@@ -1,8 +1,4 @@
-"""Datasets the benchmark runs on, reduced to a plain ``(X, Y, A)`` triple.
-
-Every arm receives exactly the same arrays, so any encoding decision has to be
-made once, here, rather than four times inside the adapters.
-"""
+"""Raw benchmark features and labels, before any fitted transformations."""
 
 from __future__ import annotations
 
@@ -11,12 +7,14 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from .preprocessing import Features
+
 warnings.filterwarnings("ignore")
 
 
 @dataclass
 class Dataset:
-    X: np.ndarray  # float features, sensitive attribute excluded
+    X: Features  # raw features, sensitive attribute excluded
     Y: np.ndarray  # 0/1 outcome
     A: np.ndarray  # 0/1 sensitive attribute
     name: str
@@ -80,15 +78,7 @@ def compas(seed: int = 0) -> Dataset:
     race = pd.Series(frame.index.get_level_values("race"), dtype="object")
     A = (race == "African-American").to_numpy().astype(int)
 
-    features = frame.drop(columns=["race", "c_charge_desc"])
-    numeric = features.select_dtypes(include="number")
-    categorical = pd.get_dummies(
-        features.select_dtypes(exclude="number"), drop_first=True
-    )
-    X = pd.concat([numeric, categorical], axis=1).to_numpy(dtype=float)
-    # Standardise: the arms use different optimizers, and raw priors_count
-    # (0-36) beside binary indicators makes several of them converge badly.
-    X = (X - X.mean(axis=0)) / np.where(X.std(axis=0) == 0, 1.0, X.std(axis=0))
+    X = frame.drop(columns=["race", "c_charge_desc"])
 
     return Dataset(
         X,
@@ -97,7 +87,7 @@ def compas(seed: int = 0) -> Dataset:
         "compas",
         "recidivated within two years",
         ("Caucasian", "African-American"),
-        note=f"{len(X)} rows, {X.shape[1]} features, race excluded from features",
+        note=f"{len(X)} rows, {X.shape[1]} raw features, race excluded from features",
     )
 
 
@@ -137,17 +127,11 @@ def adult(max_rows: int = 12000, seed: int = 0) -> Dataset:
     sex = pd.Series(frame.index.get_level_values("sex"), dtype="object")
     A = (sex == "Female").to_numpy().astype(int)
 
-    features = frame.drop(columns=["sex", "race", "native-country"])
-    numeric = features.select_dtypes(include="number")
-    categorical = pd.get_dummies(
-        features.select_dtypes(exclude="number"), drop_first=True
-    )
-    X = pd.concat([numeric, categorical], axis=1).to_numpy(dtype=float)
-    X = (X - X.mean(axis=0)) / np.where(X.std(axis=0) == 0, 1.0, X.std(axis=0))
+    X = frame.drop(columns=["sex", "race", "native-country"])
 
     if max_rows and len(X) > max_rows:
         keep = np.random.default_rng(seed).choice(len(X), max_rows, replace=False)
-        X, Y, A = X[keep], Y[keep], A[keep]
+        X, Y, A = X.iloc[keep], Y[keep], A[keep]
 
     return Dataset(
         X,
@@ -156,7 +140,7 @@ def adult(max_rows: int = 12000, seed: int = 0) -> Dataset:
         "adult",
         "earns more than 50K",
         ("Male", "Female"),
-        note=f"{len(X)} rows, {X.shape[1]} features, sex and race excluded",
+        note=f"{len(X)} rows, {X.shape[1]} raw features, sex and race excluded",
     )
 
 

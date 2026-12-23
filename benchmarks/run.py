@@ -37,6 +37,7 @@ warnings.filterwarnings("ignore")
 
 from benchmarks.adapters import ARMS  # noqa: E402
 from benchmarks.datasets import LOADERS  # noqa: E402
+from benchmarks.preprocessing import CANDIDATE_RATIO, take_rows  # noqa: E402
 
 RESULTS = Path(__file__).resolve().parent / "results"
 
@@ -178,7 +179,7 @@ def main() -> None:
 
     data = LOADERS[args.dataset]()
     print(
-        f"  {data.name}: {len(data.X)} rows, {data.X.shape[1]} features, "
+        f"  {data.name}: {len(data.X)} rows, {data.X.shape[1]} raw features, "
         f"predicting '{data.positive_label}'"
     )
     print(
@@ -195,19 +196,21 @@ def main() -> None:
         # out-of-sample violation rate is measuring.
         rng = np.random.default_rng(seed)
         order = rng.permutation(len(data.X))
-        X, Y, A = data.X[order], data.Y[order], data.A[order]
+        X, Y, A = take_rows(data.X, order), data.Y[order], data.A[order]
         cut = len(X) // 2
         tr = slice(0, cut)
         te = slice(cut, None)
         for name, arm in ARMS.items():
             started = time.perf_counter()
             try:
-                outcome = arm(X[tr], Y[tr], A[tr], args.epsilon, args.delta)
+                outcome = arm(take_rows(X, tr), Y[tr], A[tr], args.epsilon, args.delta)
                 if not outcome.abstained:
-                    pred = outcome.predict(X[te], A[te])
+                    pred = outcome.predict(take_rows(X, te), A[te])
                     gap_interval = parity_gap_interval(pred, A[te], args.alpha)
                     gap = parity_gap(pred, A[te])
-                    train_gap = parity_gap(outcome.predict(X[tr], A[tr]), A[tr])
+                    train_gap = parity_gap(
+                        outcome.predict(take_rows(X, tr), A[tr]), A[tr]
+                    )
             except Exception as exc:  # noqa: BLE001 - record, do not abort the sweep
                 per_arm[name].append(
                     {
@@ -314,6 +317,14 @@ def main() -> None:
                 "per-model Hoeffding; assumes an independent IID test sample"
             ),
             "timing_semantics": "training and probability evaluation",
+            "preprocessing": {
+                "encoding": "one-hot, drop first category, ignore unknowns",
+                "scaling": "standardize all encoded columns using fit-row statistics",
+                "empirical_fit_scope": "training split only",
+                "certified_fit_scope": "candidate only, reused for safety and test",
+                "candidate_ratio": CANDIDATE_RATIO,
+                "candidate_split_rule": "first round(candidate_ratio * n_train) rows",
+            },
             "constraint": "demographic parity",
             "constraint_expression": "abs(mean(p | A=1) - mean(p | A=0)) <= epsilon",
             "fairlearn_difference_bound": "epsilon * max(training group fractions)",

@@ -18,13 +18,21 @@ from typing import Callable
 
 import numpy as np
 
+from .preprocessing import (
+    CANDIDATE_RATIO,
+    Features,
+    candidate_count,
+    fit_preprocessor,
+    take_rows,
+)
+
 warnings.filterwarnings("ignore")
 
 #: ``(X, A) -> P(predicted label = 1 | X, A)`` for the deployed policy.
 #: A deterministic classifier returns 0/1; a randomized classifier returns its
 #: positive-label probabilities. These are policy probabilities, which need not
 #: be an estimator's predicted probability of the *true* label.
-Predictor = Callable[[np.ndarray, np.ndarray], np.ndarray]
+Predictor = Callable[[Features, np.ndarray], np.ndarray]
 
 
 @dataclass
@@ -70,12 +78,13 @@ def unconstrained_arm(X, Y, A, epsilon: float, delta: float) -> Outcome:
     """
     from sklearn.linear_model import LogisticRegression
 
-    model = LogisticRegression(max_iter=1000).fit(X, Y)
+    preprocessor = fit_preprocessor(X)
+    model = LogisticRegression(max_iter=1000).fit(preprocessor.transform(X), Y)
     return Outcome(
         "baseline",
         "LogisticRegression",
         False,
-        predict=lambda Xn, An: model.predict(Xn).astype(int),
+        predict=lambda Xn, An: model.predict(preprocessor.transform(Xn)).astype(int),
     )
 
 
@@ -84,9 +93,21 @@ def fair_seldonian_arm(X, Y, A, epsilon: float, delta: float) -> Outcome:
     from fair_seldonian import QSA, SeldonianConfig, demographic_parity, predict
 
     config = SeldonianConfig(
-        constraint=demographic_parity(epsilon, groups=("1", "0")), delta=delta
+        constraint=demographic_parity(epsilon, groups=("1", "0")),
+        delta=delta,
+        candidate_ratio=CANDIDATE_RATIO,
     )
-    result = QSA(X, Y.astype(float), A.astype(str), "opt", None, None, config)
+    n_candidate = candidate_count(len(X))
+    preprocessor = fit_preprocessor(take_rows(X, slice(0, n_candidate)))
+    result = QSA(
+        preprocessor.transform(X),
+        Y.astype(float),
+        A.astype(str),
+        "opt",
+        None,
+        None,
+        config,
+    )
     if not result.passed_safety:
         return Outcome(
             "fair-seldonian",
@@ -99,7 +120,9 @@ def fair_seldonian_arm(X, Y, A, epsilon: float, delta: float) -> Outcome:
         "fair-seldonian",
         "QSA (opt)",
         False,
-        predict=lambda Xn, An: predict(theta, theta1, Xn).detach().numpy(),
+        predict=lambda Xn, An: predict(theta, theta1, preprocessor.transform(Xn))
+        .detach()
+        .numpy(),
     )
 
 
@@ -112,17 +135,29 @@ def seldonian_toolkit_arm(X, Y, A, epsilon: float, delta: float) -> Outcome:
     from seldonian.seldonian_algorithm import SeldonianAlgorithm
     from seldonian.spec import SupervisedSpec
 
+    n_candidate = candidate_count(len(X))
+    preprocessor = fit_preprocessor(take_rows(X, slice(0, n_candidate)))
+    transformed = preprocessor.transform(X)
     S = np.column_stack([(A == 0).astype(int), (A == 1).astype(int)])
     meta = SupervisedMetaData(
         sub_regime="classification",
-        all_col_names=[f"f{i}" for i in range(X.shape[1])] + ["A0", "A1", "label"],
-        feature_col_names=[f"f{i}" for i in range(X.shape[1])],
+        all_col_names=[f"f{i}" for i in range(transformed.shape[1])]
+        + ["A0", "A1", "label"],
+        feature_col_names=[f"f{i}" for i in range(transformed.shape[1])],
         label_col_names=["label"],
         sensitive_col_names=["A0", "A1"],
     )
-    dataset = SupervisedDataSet(
-        features=X, labels=Y, sensitive_attrs=S, num_datapoints=len(X), meta=meta
-    )
+
+    def make_dataset(rows):
+        return SupervisedDataSet(
+            features=transformed[rows],
+            labels=Y[rows],
+            sensitive_attrs=S[rows],
+            num_datapoints=len(Y[rows]),
+            meta=meta,
+        )
+
+    dataset = make_dataset(slice(None))
     tree = ParseTree(
         delta=delta,
         regime="supervised_learning",
@@ -150,7 +185,9 @@ def seldonian_toolkit_arm(X, Y, A, epsilon: float, delta: float) -> Outcome:
         model=model,
         parse_trees=[tree],
         sub_regime="classification",
-        frac_data_in_safety=0.6,
+        frac_data_in_safety=1 - CANDIDATE_RATIO,
+        candidate_dataset=make_dataset(slice(0, n_candidate)),
+        safety_dataset=make_dataset(slice(n_candidate, None)),
         primary_objective=objectives.binary_logistic_loss,
         initial_solution_fn=initialize,
     )
@@ -231,7 +268,9 @@ def seldonian_toolkit_arm(X, Y, A, epsilon: float, delta: float) -> Outcome:
         "seldonian-toolkit",
         "SeldonianAlgorithm",
         False,
-        predict=lambda Xn, An: np.asarray(model.predict(solution, Xn)),
+        predict=lambda Xn, An: np.asarray(
+            model.predict(solution, preprocessor.transform(Xn))
+        ),
         diagnostics=diagnostics,
     )
 
@@ -261,16 +300,20 @@ def fairlearn_arm(X, Y, A, epsilon: float, delta: float) -> Outcome:
         LogisticRegression(max_iter=1000),
         DemographicParity(difference_bound=fairlearn_difference_bound(A, epsilon)),
     )
-    eg.fit(X, Y, sensitive_features=A)
+    preprocessor = fit_preprocessor(X)
+    eg.fit(preprocessor.transform(X), Y, sensitive_features=A)
 
     def _predict(Xn, An):
         # Public mixture weights describe the same randomized policy as
         # eg.predict(). Integrate over that policy so repeated evaluations do
         # not introduce random draws into the measured parity gap.
+        transformed = preprocessor.transform(Xn)
         probabilities = np.zeros(len(Xn), dtype=float)
         for index, weight in eg.weights_.items():
             if weight:
-                probabilities += weight * np.asarray(eg.predictors_[index].predict(Xn))
+                probabilities += weight * np.asarray(
+                    eg.predictors_[index].predict(transformed)
+                )
         return probabilities
 
     return Outcome(
@@ -292,7 +335,10 @@ def aif360_arm(X, Y, A, epsilon: float, delta: float) -> Outcome:
     from aif360.sklearn.preprocessing import Reweighing, ReweighingMeta
     from sklearn.linear_model import LogisticRegression
 
-    frame = pd.DataFrame(X, columns=[f"f{i}" for i in range(X.shape[1])])
+    preprocessor = fit_preprocessor(X)
+    transformed = preprocessor.transform(X)
+    columns = [f"f{i}" for i in range(transformed.shape[1])]
+    frame = pd.DataFrame(transformed, columns=columns)
     frame.index = pd.Index(A, name="A")
     model = ReweighingMeta(
         estimator=LogisticRegression(max_iter=1000), reweigher=Reweighing("A")
@@ -300,7 +346,7 @@ def aif360_arm(X, Y, A, epsilon: float, delta: float) -> Outcome:
     model.fit(frame, pd.Series(Y, index=frame.index))
 
     def _predict(Xn, An):
-        f = pd.DataFrame(Xn, columns=[f"f{i}" for i in range(Xn.shape[1])])
+        f = pd.DataFrame(preprocessor.transform(Xn), columns=columns)
         f.index = pd.Index(An, name="A")
         return np.asarray(model.predict(f)).astype(int)
 

@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 from benchmarks import adapters, run
 from benchmarks.datasets import synthetic
+from sklearn.preprocessing import StandardScaler
 
 
 def test_toolkit_initialization_uses_only_candidate_rows(
@@ -29,7 +30,8 @@ def test_toolkit_initialization_uses_only_candidate_rows(
     outcome = adapters.seldonian_toolkit_arm(data.X, data.Y, data.A, 0.15, 0.05)
     assert not outcome.abstained
     assert len(calls) == 1
-    np.testing.assert_array_equal(calls[0][0], data.X[:4000])
+    expected = StandardScaler().fit_transform(data.X[:4000])
+    np.testing.assert_allclose(calls[0][0], expected)
     np.testing.assert_array_equal(calls[0][1], data.Y[:4000])
     assert outcome.diagnostics["initialization_succeeded"]
     assert outcome.diagnostics["optimizer_iterations"] == 200

@@ -106,19 +106,20 @@ def test_fairlearn_adapter_integrates_its_randomized_policy(
     pytest.importorskip("fairlearn")
     from fairlearn.reductions import ExponentiatedGradient
 
-    models = []
+    fitted = []
     original_fit = ExponentiatedGradient.fit
 
-    def capture_fit(self, *args, **kwargs):
-        original_fit(self, *args, **kwargs)
-        models.append(self)
-        return self
+    def capture_fit(self, X, *args, **kwargs):
+        result = original_fit(self, X, *args, **kwargs)
+        fitted.append((self, X))
+        return result
 
     monkeypatch.setattr(ExponentiatedGradient, "fit", capture_fit)
     data = synthetic(n=2000)
     outcome = adapters.fairlearn_arm(data.X, data.Y, data.A, epsilon=0.01, delta=0.05)
     probabilities = outcome.predict(data.X, data.A)
     # This is the probability distribution that eg.predict() samples from.
-    np.testing.assert_allclose(probabilities, models[0]._pmf_predict(data.X)[:, 1])
+    model, transformed = fitted[0]
+    np.testing.assert_allclose(probabilities, model._pmf_predict(transformed)[:, 1])
     assert np.any((probabilities > 0) & (probabilities < 1))
     np.testing.assert_array_equal(probabilities, outcome.predict(data.X, data.A))

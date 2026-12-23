@@ -163,9 +163,17 @@ event, not the unobserved population constraint. Trials currently reuse one
 fixed dataset, so the intervals across trials describe the random-split
 protocol conditional on that dataset. Fresh independent training samples and
 an independent evaluation population are needed for population-level studies.
-Current real-data preprocessing uses held-out feature information, so its gap
-intervals are nominal diagnostics until preprocessing is fixed. These outputs
-must not be interpreted as proving the Seldonian guarantee.
+
+## Feature preprocessing
+
+Each trial splits raw features before fitting a one-hot encoder and a
+standard scaler. Logistic regression, Fairlearn, and AIF360 fit their
+preprocessing on the training half. Fair-Seldonian and Toolkit fit theirs on
+the first `round(0.4 * training_rows)` shuffled training rows, the candidate
+split used by both methods. The certified methods reuse that fitted transform
+for safety evaluation, and all methods reuse their fitted transform at test
+time. The encoder ignores unseen categories. Scaling uses the fit rows'
+statistics for all encoded columns, including indicators.
 
 ## Environment
 
@@ -200,12 +208,8 @@ can render them without anyone re-running four training algorithms.
 
 ## Remaining comparison issues
 
-Prediction semantics, Fairlearn's constraint, Toolkit initialization and
-failure reporting, violation-rate denominators, and uncertainty reporting
-have been corrected. The comparison still needs:
+The comparison still needs:
 
-* Fit preprocessing independently of held-out data, including the safety
-  split of each certified method.
 * A reproducible clean benchmark environment and recorded package versions.
 * Fresh synthetic training trials and independent evaluation samples for
   population-level claims; real-data split results have a narrower scope.
