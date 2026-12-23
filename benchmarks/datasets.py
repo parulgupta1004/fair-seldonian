@@ -11,6 +11,8 @@ from .preprocessing import Features
 
 warnings.filterwarnings("ignore")
 
+SYNTHETIC_GROUP_SHIFT = 0.8
+
 
 @dataclass
 class Dataset:
@@ -32,7 +34,11 @@ def synthetic(n: int = 20000, seed: int = 0) -> Dataset:
     rng = np.random.default_rng(seed)
     A = rng.integers(0, 2, n)
     X = np.column_stack(
-        [rng.normal(size=n), rng.normal(size=n) + 0.8 * A, rng.normal(size=n)]
+        [
+            rng.normal(size=n),
+            rng.normal(size=n) + SYNTHETIC_GROUP_SHIFT * A,
+            rng.normal(size=n),
+        ]
     )
     p = 0.25 + 0.35 * A + 0.10 * (X[:, 0] > 0)
     Y = (rng.random(n) < np.clip(p, 0, 1)).astype(int)

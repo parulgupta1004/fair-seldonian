@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from typing import NamedTuple
 
 import numpy as np
@@ -215,7 +216,12 @@ def gradient_candidate(
     init_sol: torch.Tensor,
     init_sol1: torch.Tensor,
     config: SeldonianConfig = DEFAULT_CONFIG,
-) -> tuple[torch.Tensor, torch.Tensor, object]:
+    *,
+    candidate_loss: Callable[
+        [torch.Tensor, torch.Tensor, np.ndarray, np.ndarray], torch.Tensor
+    ]
+    | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, _GradientResult]:
     """Restore feasibility, then improve log loss using the predicted safety bound.
 
     Restoration takes bound-only steps towards ``-_FEASIBILITY_MARGIN``. Descent
@@ -223,6 +229,8 @@ def gradient_candidate(
     the returned candidate, and an iterate qualifies as feasible at a bound of
     zero. If no iterate meets that threshold, the best penalized-loss iterate
     goes to the independent safety test.
+
+    A candidate-only loss can be supplied by experiments that compare objectives.
 
     :raises ValueError: if the constraint bound does not support differentiation.
     """
@@ -270,14 +278,17 @@ def gradient_candidate(
                 )
             bound = theta.new_tensor(bound)
 
-        log_loss = -f_hat(theta, theta1, cand_data_X, cand_data_Y)
-        objective = log_loss + config.penalty * torch.clamp(
+        if candidate_loss is None:
+            loss = -f_hat(theta, theta1, cand_data_X, cand_data_Y)
+        else:
+            loss = candidate_loss(theta, theta1, cand_data_X, cand_data_Y)
+        objective = loss + config.penalty * torch.clamp(
             bound + _FEASIBILITY_MARGIN, min=0.0
         )
         evaluations += 1
         finite = bool(torch.isfinite(bound) & torch.isfinite(objective))
         if finite:
-            score = float(log_loss.detach())
+            score = float(loss.detach())
             penalized = float(objective.detach())
             if float(bound.detach()) <= 0.0 and (
                 best_feasible is None or score < best_feasible[0]
@@ -358,7 +369,8 @@ def gradient_candidate(
     elif not finite:
         status, message = 1, "adam: stopped on a non-finite objective"
     elif best_feasible is not None:
-        status, message = 0, f"adam: feasible, log loss {best_feasible[0]:.4f}"
+        metric = "log loss" if candidate_loss is None else "candidate loss"
+        status, message = 0, f"adam: feasible, {metric} {best_feasible[0]:.4f}"
     else:
         status, message = 2, "adam: no iterate met the candidate bound"
 
