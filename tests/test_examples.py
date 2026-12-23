@@ -35,7 +35,7 @@ def test_examples_are_discovered() -> None:
 #: party being down cannot fail an unrelated pull request. sklearn caches to
 #: ``SCIKIT_LEARN_DATA`` when set, which keeps the download out of a home
 #: directory that may not be writable.
-NETWORK_NOTEBOOKS = {"real_world_adult.ipynb"}
+NETWORK_NOTEBOOKS = {"real_world_adult.ipynb", "adam_fairness_benchmark.ipynb"}
 
 
 def _notebook_params() -> list:

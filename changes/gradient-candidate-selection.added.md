@@ -1,0 +1,1 @@
+Added experimental Adam candidate selection with a feasibility phase followed by penalized log-loss descent. Adam keeps the best feasible iterate across both phases, and the held-out safety test decides whether to certify it. Adam supports differentiable tree bounds. by @parulgupta1004

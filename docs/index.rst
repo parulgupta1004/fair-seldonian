@@ -46,6 +46,16 @@ returns a model it cannot certify.
       Hoeffding, empirical Bernstein and betting intervals are distribution-free;
       Student's t is available for comparison against the literature.
 
+.. card:: How optimizer choice affects certified model performance
+   :link: examples/adam_fairness_benchmark
+   :link-type: doc
+   :class-card: sd-mb-4
+
+   Across 12 Adult splits, Adam raised balanced accuracy from 49.2% to 60.0%
+   compared with Powell, while positive-class recall fell from 42.0% to 29.2%.
+   Compare both optimizers with Fairlearn, AIF360, and logistic regression
+   across demographic-parity targets on Adult and COMPAS.
+
 Get started
 -----------
 

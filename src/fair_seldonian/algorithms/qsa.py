@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from typing import NamedTuple
 
 import numpy as np
@@ -40,13 +41,9 @@ def passes_safety(upper_bound: float) -> bool:
 class Diagnostics(NamedTuple):
     """Why a run ended the way it did.
 
-    ``candidate_upper_bound > 0`` means candidate selection never reached a
-    feasible point and the safety test was doomed before it ran; that is a
-    *different* failure from a feasible candidate being rejected on the safety
-    data, and the two call for different remedies. Reporting only "no solution
-    found" conflates them, and a non-monotone solution curve then invites an
-    explanation in terms of the bound or the iteration budget when the real cause
-    is that candidate selection never left the infeasible region.
+    Both upper bounds evaluate the returned candidate, each on its own split.
+    Candidate selection uses a separate predicted safety bound. Only the held-out
+    safety bound determines whether QSA returns a certified solution.
     """
 
     candidate_upper_bound: float
@@ -191,6 +188,195 @@ def safety_test(
     return passes_safety(float(upper_bound))
 
 
+class _GradientResult:
+    """Stands in for a SciPy ``OptimizeResult`` so ``Diagnostics`` is unchanged."""
+
+    __slots__ = ("status", "nit", "nfev", "message")
+
+    def __init__(self, status: int, nit: int, nfev: int, message: str) -> None:
+        self.status = status
+        self.nit = nit
+        self.nfev = nfev
+        self.message = message
+
+
+#: Fraction of the epoch budget spent reaching feasibility before accuracy is
+#: considered at all.
+_RESTORATION_FRACTION = 0.3
+
+#: Aim for slack in the predicted safety bound during restoration.
+_FEASIBILITY_MARGIN = 0.01
+
+
+def gradient_candidate(
+    cand_data_X: np.ndarray,
+    cand_data_Y: np.ndarray,
+    cand_data_T: np.ndarray,
+    seldonian_type: str,
+    init_sol: torch.Tensor,
+    init_sol1: torch.Tensor,
+    config: SeldonianConfig = DEFAULT_CONFIG,
+    *,
+    candidate_loss: Callable[
+        [torch.Tensor, torch.Tensor, np.ndarray, np.ndarray], torch.Tensor
+    ]
+    | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, _GradientResult]:
+    """Restore feasibility, then improve log loss using the predicted safety bound.
+
+    Restoration takes bound-only steps towards ``-_FEASIBILITY_MARGIN``. Descent
+    uses log loss plus a penalty for crossing that margin. Both phases can supply
+    the returned candidate, and an iterate qualifies as feasible at a bound of
+    zero. If no iterate meets that threshold, the best penalized-loss iterate
+    goes to the independent safety test.
+
+    A candidate-only loss can be supplied by experiments that compare objectives.
+
+    :raises ValueError: if the constraint bound does not support differentiation.
+    """
+    if seldonian_type == "affine":
+        raise ValueError(
+            "optimizer='adam' does not support seldonian_type='affine': its bound "
+            "returns a float rather than a tensor, so there is no gradient. Use a "
+            "tree variant ('opt' is the closest), or keep the default optimizer."
+        )
+
+    theta = init_sol.detach().clone().requires_grad_(True)
+    theta1 = init_sol1.detach().clone().requires_grad_(True)
+    optimiser = torch.optim.Adam([theta, theta1], lr=config.learning_rate)
+
+    steps = 0
+    evaluations = 0
+    bad_gradient = False
+    best_feasible: tuple[float, tuple[torch.Tensor, torch.Tensor]] | None = None
+    best_penalized: tuple[float, tuple[torch.Tensor, torch.Tensor]] | None = None
+
+    def snapshot() -> tuple[torch.Tensor, torch.Tensor]:
+        return theta.detach().clone(), theta1.detach().clone()
+
+    initial = snapshot()
+
+    def evaluate() -> tuple[torch.Tensor, torch.Tensor, bool]:
+        nonlocal evaluations, best_feasible, best_penalized
+
+        bound = ghat(
+            theta,
+            theta1,
+            cand_data_X,
+            cand_data_Y,
+            cand_data_T,
+            config.candidate_ratio,
+            seldonian_type,
+            config,
+        )
+        if not torch.is_tensor(bound):
+            if np.isfinite(bound):
+                raise ValueError(
+                    f"seldonian_type={seldonian_type!r} produced a "
+                    f"{type(bound).__name__} rather than a tensor, so "
+                    "optimizer='adam' cannot differentiate it."
+                )
+            bound = theta.new_tensor(bound)
+
+        if candidate_loss is None:
+            loss = -f_hat(theta, theta1, cand_data_X, cand_data_Y)
+        else:
+            loss = candidate_loss(theta, theta1, cand_data_X, cand_data_Y)
+        objective = loss + config.penalty * torch.clamp(
+            bound + _FEASIBILITY_MARGIN, min=0.0
+        )
+        evaluations += 1
+        finite = bool(torch.isfinite(bound) & torch.isfinite(objective))
+        if finite:
+            score = float(loss.detach())
+            penalized = float(objective.detach())
+            if float(bound.detach()) <= 0.0 and (
+                best_feasible is None or score < best_feasible[0]
+            ):
+                best_feasible = score, snapshot()
+            if best_penalized is None or penalized < best_penalized[0]:
+                best_penalized = penalized, snapshot()
+        return bound, objective, finite
+
+    def step(objective: torch.Tensor) -> bool:
+        nonlocal steps, bad_gradient
+
+        optimiser.zero_grad()
+        objective.backward()
+        bad_gradient = any(
+            p.grad is not None and not torch.isfinite(p.grad).all()
+            for p in (theta, theta1)
+        )
+        if bad_gradient:
+            return False
+        optimiser.step()
+        steps += 1
+        return True
+
+    def restart(point: tuple[torch.Tensor, torch.Tensor]) -> None:
+        nonlocal optimiser
+
+        with torch.no_grad():
+            theta.copy_(point[0])
+            theta1.copy_(point[1])
+        optimiser = torch.optim.Adam([theta, theta1], lr=config.learning_rate)
+
+    restoration_budget = int(config.max_iter * _RESTORATION_FRACTION)
+    bound, objective, finite = evaluate()
+    lowest_bound = float("inf")
+    restoration_point = initial
+    while finite:
+        value = float(bound.detach())
+        if value < lowest_bound:
+            lowest_bound, restoration_point = value, snapshot()
+        if (
+            value <= -_FEASIBILITY_MARGIN
+            or steps >= restoration_budget
+            or not bound.requires_grad
+            or not step(bound)
+        ):
+            break
+        bound, objective, finite = evaluate()
+
+    # Zero coefficients give a constant policy. For demographic parity this
+    # eliminates the empirical rate gap. Compare bounds because other
+    # constraints can be better served by the point found during restoration.
+    if (
+        steps < config.max_iter
+        and not bad_gradient
+        and finite
+        and float(bound.detach()) > 0.0
+    ):
+        if best_feasible is not None:
+            restart(best_feasible[1])
+            bound, objective, finite = evaluate()
+        else:
+            restart((torch.zeros_like(theta), torch.zeros_like(theta1)))
+            bound, objective, finite = evaluate()
+            if not finite or float(bound.detach()) > lowest_bound:
+                restart(restoration_point)
+                bound, objective, finite = evaluate()
+
+    for _ in range(config.max_iter - steps):
+        if bad_gradient or not finite or not step(objective):
+            break
+        _, objective, finite = evaluate()
+
+    chosen = best_feasible or best_penalized
+    params = chosen[1] if chosen is not None else initial
+    if bad_gradient:
+        status, message = 1, "adam: stopped on a non-finite gradient"
+    elif not finite:
+        status, message = 1, "adam: stopped on a non-finite objective"
+    elif best_feasible is not None:
+        metric = "log loss" if candidate_loss is None else "candidate loss"
+        status, message = 0, f"adam: feasible, {metric} {best_feasible[0]:.4f}"
+    else:
+        status, message = 2, "adam: no iterate met the candidate bound"
+
+    return params[0], params[1], _GradientResult(status, steps, evaluations, message)
+
+
 def get_cand_solution(
     cand_data_X: np.ndarray,
     cand_data_Y: np.ndarray,
@@ -203,10 +389,23 @@ def get_cand_solution(
     """
     This function provides the candidate solution.
 
+    Uses :func:`gradient_candidate` when ``config.optimizer`` is ``"adam"``, and
+    otherwise hands the objective to SciPy.
+
     :return: ``(theta, theta1, optimizer_result)``.
     """
     if init_sol is None or init_sol1 is None:
         init_sol, init_sol1 = simple_logistic(cand_data_X, cand_data_Y)
+    if config.optimizer.lower() == "adam":
+        return gradient_candidate(
+            cand_data_X,
+            cand_data_Y,
+            cand_data_T,
+            seldonian_type,
+            init_sol,
+            init_sol1,
+            config,
+        )
     init_theta = np.concatenate((init_sol.detach().numpy(), init_sol1.detach().numpy()))
     res = minimize(
         cand_obj,
