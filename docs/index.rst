@@ -46,6 +46,16 @@ returns a model it cannot certify.
       Hoeffding, empirical Bernstein and betting intervals are distribution-free;
       Student's t is available for comparison against the literature.
 
+.. card:: Accuracy and demographic parity on Adult and COMPAS
+   :link: examples/adam_fairness_benchmark
+   :link-type: doc
+   :class-card: sd-mb-4
+
+   On three Adult splits, Fair-Seldonian with Adam averaged 76.5% expected
+   accuracy and a 0.8-point demographic-parity gap. The notebook compares
+   these results with Fairlearn and AIF360 and shows how each method fared on
+   the same COMPAS splits.
+
 Get started
 -----------
 

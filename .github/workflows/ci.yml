@@ -74,7 +74,7 @@ jobs:
       # these tests are ever renamed or dropped rather than silently passing.
       - run: pytest -k notebook -v --no-cov
 
-  # The Adult notebook downloads its dataset, so it runs on a schedule and on
+  # These notebooks download datasets, so they run on a schedule and on
   # demand rather than on every pull request: a third party being unreachable
   # should not fail unrelated work. Pull requests still check it for stale API
   # usage via test_notebooks_do_not_unpack_qsa_as_a_three_tuple, which needs no
@@ -94,9 +94,9 @@ jobs:
         with:
           path: ${{ github.workspace }}/.sklearn-data
           key: sklearn-adult-v2
-      - run: pip install -e ".[dev,notebook-test]"
+      - run: pip install -e ".[dev,notebook-test]" -r benchmarks/requirements.txt
       - name: Notebook execution dependencies are present
-        run: python -c "import nbclient, nbformat, ipykernel, matplotlib"
+        run: python -c "import nbclient, nbformat, ipykernel, matplotlib, fairlearn, aif360"
       - run: pytest -k notebook -m network -v --no-cov
 
   # Installs the built package with no extras at all, outside the source tree,
